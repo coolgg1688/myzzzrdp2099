@@ -948,6 +948,31 @@ pub fn change_id(id: String) {
     });
 }
 
+/// zremote66: 「生成新 ID」——每次调用产出一个新的硬件随机 6~9 位数字 ID，
+/// 向会合服务器完成注册并把新 ID 写入配置；返回新 ID（注册失败返回空串）。
+/// 主控端直接用返回的 ID 即可连接控制本机。
+#[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
+pub fn regen_id() -> String {
+    let old_id = get_id();
+    for _ in 0..8 {
+        let Some(new_id) = hbb_common::config::Config::gen_random_id() else {
+            break;
+        };
+        if new_id == old_id {
+            continue;
+        }
+        reset_async_job_status();
+        let err = change_id_shared(new_id.clone(), old_id.clone());
+        if err.is_empty() {
+            log::info!("Regenerated id: {} -> {}", old_id, new_id);
+            return new_id;
+        }
+        log::warn!("Regenerate id {} rejected: {}", new_id, err);
+        // ID 被占用/格式问题：换一个再试
+    }
+    String::new()
+}
+
 #[inline]
 pub fn http_request(url: String, method: String, body: Option<String>, header: String) {
     // Respond to concurrent requests for resources
@@ -1593,7 +1618,11 @@ pub async fn change_id_shared(id: String, old_id: String) -> String {
 }
 
 pub async fn change_id_shared_(id: String, old_id: String) -> &'static str {
-    if !hbb_common::is_valid_custom_id(&id) {
+    // zremote66: ID 统一为 6~9 位纯数字（硬件随机），不走「必须字母开头」的自定义 ID 规则
+    let is_zremote66_numeric_id = (6..=9).contains(&id.len())
+        && id.chars().all(|c| c.is_ascii_digit())
+        && !id.starts_with('0');
+    if !is_zremote66_numeric_id && !hbb_common::is_valid_custom_id(&id) {
         log::debug!(
             "debugging invalid id: \"{id}\", len: {}, base64: \"{}\"",
             id.len(),

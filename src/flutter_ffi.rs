@@ -1026,6 +1026,12 @@ pub fn main_change_id(new_id: String) {
     change_id(new_id)
 }
 
+/// zremote66: 生成一个新的硬件随机 6~9 位数字 ID 并注册到会合服务器。
+/// 返回新 ID；失败返回空串。主控端输入该 ID 即可连接本机。
+pub fn main_regen_id() -> String {
+    regen_id()
+}
+
 pub fn main_get_async_status() -> String {
     get_async_job_status()
 }

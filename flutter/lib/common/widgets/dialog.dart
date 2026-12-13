@@ -69,118 +69,90 @@ class RegexValidationRule extends ValidationRule {
   }
 }
 
+/// zremote66: ID 不再由用户手工输入。点一次「生成新 ID」就产出一个新的
+/// 硬件随机 6~9 位数字 ID，注册到会合服务器后直接把结果展示出来，
+/// 主控端拿这串 ID 即可连接本机。
 void changeIdDialog() {
-  var newId = "";
-  var msg = "";
   var isInProgress = false;
-  TextEditingController controller = TextEditingController();
-  final RxString rxId = controller.text.trim().obs;
+  var msg = '';
+  var newId = '';
 
-  final rules = [
-    RegexValidationRule('starts with a letter', RegExp(r'^[a-zA-Z]')),
-    LengthRangeValidationRule(6, 16),
-    RegexValidationRule('allowed characters', RegExp(r'^[\w-]*$'))
-  ];
-
+  // 注意：dialogManager.show 的回调必须同步返回 Widget，异步逻辑放在内部闭包
   gFFI.dialogManager.show((setState, close, context) {
-    submit() async {
-      debugPrint("onSubmit");
-      newId = controller.text.trim();
-
-      final Iterable violations = rules.where((r) => !r.validate(newId));
-      if (violations.isNotEmpty) {
-        setState(() {
-          msg = (isDesktop || isWebDesktop)
-              ? '${translate('Prompt')}:  ${violations.map((r) => r.name).join(', ')}'
-              : violations.map((r) => r.name).join(', ');
-        });
-        return;
-      }
-
+    Future<void> generate() async {
+      if (isInProgress) return;
       setState(() {
-        msg = "";
         isInProgress = true;
-        bind.mainChangeId(newId: newId);
+        msg = '';
       });
-
-      var status = await bind.mainGetAsyncStatus();
-      while (status == " ") {
-        await Future.delayed(const Duration(milliseconds: 100));
-        status = await bind.mainGetAsyncStatus();
+      String res = '';
+      try {
+        res = await bind.mainRegenId();
+      } catch (e) {
+        res = '';
+        msg = '生成失败：$e';
       }
-      if (status.isEmpty) {
-        // ok
-        close();
-        return;
+      if (res.isNotEmpty) {
+        newId = res;
+        msg = '';
+        // 主界面 ID 同步刷新
+        gFFI.serverModel.fetchID();
+      } else if (msg.isEmpty) {
+        msg = '生成失败，请检查网络或会合服务器是否可用';
       }
       setState(() {
         isInProgress = false;
-        msg = (isDesktop || isWebDesktop)
-            ? '${translate('Prompt')}: ${translate(status)}'
-            : translate(status);
       });
     }
 
     return CustomAlertDialog(
-      title: Text(translate("Change ID")),
+      title: const Text('更改 ID'),
       content: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(translate("id_change_tip")),
-          const SizedBox(
-            height: 12.0,
+          const Text('ID 由程序按本机硬件随机生成，无需手动输入。'
+              '点一次按钮生成一个新 ID，主控端输入该 ID 即可连接控制本机。'),
+          const SizedBox(height: 16),
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 18),
+            decoration: BoxDecoration(
+              color: const Color(0xFFF2F4F7),
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: const Color(0xFFDCE0E6)),
+            ),
+            child: SelectableText(
+              newId.isEmpty ? '（尚未生成）' : newId,
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                fontSize: 26,
+                letterSpacing: 2,
+                fontWeight: FontWeight.w600,
+                color: newId.isEmpty ? Colors.grey : Colors.black87,
+              ),
+            ),
           ),
-          TextField(
-            decoration: InputDecoration(
-                labelText: translate('Your new ID'),
-                errorText: msg.isEmpty ? null : translate(msg),
-                suffixText: '${rxId.value.length}/16',
-                suffixStyle: const TextStyle(fontSize: 12, color: Colors.grey)),
-            inputFormatters: [
-              LengthLimitingTextInputFormatter(16),
-              // FilteringTextInputFormatter(RegExp(r"[a-zA-z][a-zA-z0-9\_]*"), allow: true)
-            ],
-            controller: controller,
-            autofocus: true,
-            onChanged: (value) {
-              setState(() {
-                rxId.value = value.trim();
-                msg = '';
-              });
-            },
-          ).workaroundFreezeLinuxMint(),
-          const SizedBox(
-            height: 8.0,
-          ),
-          (isDesktop || isWebDesktop)
-              ? Obx(() => Wrap(
-                    runSpacing: 8,
-                    spacing: 4,
-                    children: rules.map((e) {
-                      var checked = e.validate(rxId.value);
-                      return Chip(
-                          label: Text(
-                            e.name,
-                            style: TextStyle(
-                                color: checked
-                                    ? const Color(0xFF0A9471)
-                                    : Color.fromARGB(255, 198, 86, 157)),
-                          ),
-                          backgroundColor: checked
-                              ? const Color(0xFFD0F7ED)
-                              : Color.fromARGB(255, 247, 205, 232));
-                    }).toList(),
-                  )).marginOnly(bottom: 8)
-              : SizedBox.shrink(),
-          // NOT use Offstage to wrap LinearProgressIndicator
-          if (isInProgress) const LinearProgressIndicator(),
+          if (msg.isNotEmpty) ...[
+            const SizedBox(height: 10),
+            Text(msg, style: const TextStyle(color: Colors.redAccent)),
+          ],
+          if (isInProgress) ...[
+            const SizedBox(height: 12),
+            const LinearProgressIndicator(),
+          ],
         ],
       ),
       actions: [
-        dialogButton("Cancel", onPressed: close, isOutline: true),
-        dialogButton("OK", onPressed: submit),
+        if (newId.isNotEmpty)
+          dialogButton('复制', onPressed: () async {
+            await Clipboard.setData(ClipboardData(text: newId));
+            showToast('已复制：$newId');
+          }, isOutline: true),
+        dialogButton(newId.isEmpty ? '生成新 ID' : '再生成一次',
+            onPressed: generate, isOutline: false),
+        dialogButton('关闭', onPressed: close, isOutline: true),
       ],
-      onSubmit: submit,
+      onSubmit: generate,
       onCancel: close,
     );
   });

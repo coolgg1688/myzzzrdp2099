@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:math';
+
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
@@ -1202,7 +1202,7 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
     return ChangeNotifierProvider.value(
         value: gFFI.serverModel,
         child: Consumer<ServerModel>(builder: ((context, model, child) {
-          return _Button('Change ID', changeIdDialog,
+          return _Button('生成新 ID', changeIdDialog,
               enabled: !locked && model.connectStatus > 0);
         })));
   }
@@ -2627,61 +2627,22 @@ class _AboutState extends State<_About> {
 
   /// 生成一个符合会合服务器自定义 ID 规则的新 ID：
   /// `is_valid_custom_id` 要求 `^[a-zA-Z][\w-]{5,15}$`，故用 z + 9 位数字（共 10 位）。
-  String _randomId() {
-    final rnd = Random.secure();
-    final digits = StringBuffer();
-    for (var i = 0; i < 9; i++) {
-      digits.write(rnd.nextInt(10));
-    }
-    return 'z$digits';
-  }
-
-  /// Z远程协助: 「重新生成ID」——生成随机 ID 并向会合服务器注册（native 侧
-  /// `mainChangeId` 成功后会把新 ID 写进本地配置，重启后仍是新 ID）。
-  /// 等待异步注册结果：空串为成功，其余为服务器/格式错误原因。
+  /// Z远程协助: 「重新生成ID」——点一次就由 native 侧按硬件指纹随机生成一个新的
+  /// 6~9 位数字 ID 并注册到会合服务器（不再需要用户输入任何内容），成功后原地显示。
   Future<void> _regenerateId(BuildContext context) async {
     if (_regenBusy || isWeb) return;
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('重新生成ID'),
-        content: const Text('将为当前设备生成一个新的 ID 并注册到服务器，'
-            '换 ID 后旧 ID 将无法再连接本机。是否继续？'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: const Text('取消'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(true),
-            child: const Text('确认'),
-          ),
-        ],
-      ),
-    );
-    if (confirmed != true) return;
     setState(() => _regenBusy = true);
     try {
-      final newId = _randomId();
-      await bind.mainChangeId(newId: newId);
-      var status = await bind.mainGetAsyncStatus();
-      // native 侧注册为后台线程，状态先置为 " "，完成后写入结果。
-      var waited = 0;
-      while (status == ' ' && waited < 150) {
-        await Future.delayed(const Duration(milliseconds: 200));
-        status = await bind.mainGetAsyncStatus();
-        waited++;
-      }
-      if (status.isEmpty) {
+      final newId = await bind.mainRegenId();
+      if (newId.isNotEmpty) {
         if (mounted) setState(() => _myId = newId);
-        showToast('ID 已更新：$newId');
-      } else if (status == ' ') {
-        showToast('重新生成ID超时，请稍后在主界面查看 ID');
+        gFFI.serverModel.fetchID();
+        showToast('新 ID：$newId（主控端输入即可连接）');
       } else {
-        showToast('重新生成ID失败：$status');
+        showToast('生成失败，请检查会合服务器连接后重试');
       }
     } catch (e) {
-      showToast('重新生成ID失败：$e');
+      showToast('生成失败：$e');
     } finally {
       if (mounted) setState(() => _regenBusy = false);
     }
