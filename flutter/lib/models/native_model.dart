@@ -23,7 +23,46 @@ final class RgbaFrame extends Struct {
 
 typedef F3 = Pointer<Uint8> Function(Pointer<Utf8>, int);
 typedef F3Dart = Pointer<Uint8> Function(Pointer<Utf8>, Int32);
+// Z远程协助: 本机「查看本机配置」——rust 侧 get_local_config_info 返回 CString 指针。
+typedef F4 = Pointer<Utf8> Function();
+typedef F4Dart = Pointer<Utf8> Function();
+// Z远程协助: 释放 get_local_config_info 的返回值(必须回 Rust 分配器，不能 malloc.free)。
+// 注意: native 签名用 dart:ffi 的 Void(大写，见 F5Native)；Dart 侧回调/绑定类型必须用小写 void(见 F5Dart)。
+typedef F5Dart = void Function(Pointer<Utf8>);
+typedef F5 = void Function(Pointer<Utf8>);
+// Z远程协助: free_local_config_info 的 native 签名必须用 Void(大写)作为返回类型，
+// 否则 NativeFunction<void Function(...)> 不是合法 NativeType，无法用于 Pointer 泛型。
+typedef F5Native = Void Function(Pointer<Utf8>);
+// Z远程协助: 输入授权码——rdc_auth_code(密文 CString)→结果 CString；rdc_auth_code_free 释放返回值。
+typedef F6 = Pointer<Utf8> Function(Pointer<Utf8>);
+typedef F6Dart = Pointer<Utf8> Function(Pointer<Utf8>);
+typedef F7Native = Void Function(Pointer<Utf8>);
+typedef F7Dart = void Function(Pointer<Utf8>);
 typedef HandleEvent = Future<void> Function(Map<String, dynamic> evt);
+
+// Z远程协助: 在后台 isolate 内经地址重建 get_local_config_info / free_local_config_info 指针并调用。
+// 参数为 List<int> [getAddr, freeAddr] 以便经 compute() 跨 isolate 传递。
+// 返回 CString 文本；任何异常返回空串(前端 toast「暂不支持/失败」)，不拖垮进程。
+String _callConfigInfoByAddress(List<int> args) {
+  try {
+    final getAddr = args[0];
+    final freeAddr = args.length > 1 ? args[1] : 0;
+    final get =
+        Pointer<NativeFunction<F4>>.fromAddress(getAddr).asFunction<F4Dart>();
+    final p = get();
+    if (p == nullptr) return '';
+    try {
+      return p.toDartString();
+    } finally {
+      if (freeAddr != 0) {
+        Pointer<NativeFunction<F5Native>>.fromAddress(freeAddr)
+            .asFunction<F5Dart>()(p);
+      }
+    }
+  } catch (_) {
+    return '';
+  }
+}
 
 /// The Linux bundle keeps the core library at lib/librustdesk.so next to the
 /// executable. Prefer that copy, mirroring flutter/linux/main.cc: the plain
@@ -63,6 +102,15 @@ class PlatformFFI {
   void setBindingForTesting(RustdeskImpl binding) => _ffiBind = binding;
 
   F3? _session_get_rgba;
+  F4? _get_local_config_info;
+  // Z远程协助: 底层函数指针(跨 isolate 需用地址重建)，用于后台 isolate 采集本机配置，
+  // 避免同步 FFI 在 UI 线程阻塞。
+  Pointer<NativeFunction<F4>>? _get_local_config_info_ptr;
+  Pointer<NativeFunction<F5Native>>? _free_local_config_info_ptr;
+  F5? _free_local_config_info;
+  // Z远程协助: 输入授权码 FFI(rdc_auth_code / rdc_auth_code_free)。web 缺失置 null。
+  F6Dart? _rdc_auth_code;
+  F7Dart? _rdc_auth_code_free;
 
   static get localeName => Platform.localeName;
 
@@ -106,6 +154,62 @@ class PlatformFFI {
 
   String translate(String name, String locale) =>
       _ffiBind.translate(name: name, locale: locale);
+
+  /// Z远程协助: 本机「查看本机配置」——调用 rust 侧 get_local_config_info 获取本机
+  /// 软硬件配置 JSON。符号缺失(安卓/web)时返回空串。采集已全链路 catch_unwind。
+  String getLocalConfigInfo() {
+    if (_get_local_config_info == null) return '';
+    final p = _get_local_config_info!();
+    if (p == nullptr) return '';
+    try {
+      return p.toDartString();
+    } finally {
+      // Z远程协助: 必须由 Rust 分配器释放(配套 free_local_config_info)，不可用 malloc.free。
+      _free_local_config_info?.call(p);
+    }
+  }
+
+  /// Z远程协助: 后台采集本机配置——把底层函数指针地址传入 compute()。
+  /// native 平台 compute() 走后台 isolate，不阻塞 UI(注册表/服务/磁盘/网速/公网IP 采集
+  /// 原本同步 FFI 会卡死 UI 导致「正在获取…无结果」)；web 平台 compute() 同步执行，
+  /// 但 web 上符号缺失时 ptr 为 null 会直接返回空串，不会走到采集。
+  Future<String> getLocalConfigInfoAsync() async {
+    // Z远程协助: 主 isolate 同步调用(与远程「查看配置信息」同一已验证路径)。
+    // 不能用 compute 真 isolate 跑 collect_config_info——其内部含公网IP请求等耗时操作，
+    // 在 isolate 中易卡死导致前端 await 永不返回(表现为「查看本机配置」无结果)。
+    if (_get_local_config_info == null) return '';
+    try {
+      final p = _get_local_config_info!();
+      if (p == nullptr) return '';
+      try {
+        return p.toDartString();
+      } finally {
+        _free_local_config_info?.call(p);
+      }
+    } catch (_) {
+      return '';
+    }
+  }
+
+  /// Z远程协助: 输入授权码(加密后的注册码)→rust 解密+UPSERT cfg0+刷新授权选项，
+  /// 返回结果字符串(成功为「授权：…；服务期至：…」，失败以「授权失败：」开头)。
+  String authCode(String code) {
+    if (_rdc_auth_code == null || _rdc_auth_code_free == null) {
+      return '授权失败：当前平台不支持';
+    }
+    final c = code.toNativeUtf8();
+    try {
+      final p = _rdc_auth_code!(c);
+      if (p == nullptr) return '授权失败：未知错误';
+      try {
+        return p.toDartString();
+      } finally {
+        _rdc_auth_code_free!(p);
+      }
+    } finally {
+      malloc.free(c);
+    }
+  }
 
   Uint8List? getRgba(SessionID sessionId, int display, int bufSize) {
     if (_session_get_rgba == null) return null;
@@ -153,6 +257,36 @@ class PlatformFFI {
     debugPrint('initializing FFI $_appType');
     try {
       _session_get_rgba = dylib.lookupFunction<F3Dart, F3>("session_get_rgba");
+      try {
+        _get_local_config_info =
+            dylib.lookupFunction<F4Dart, F4>("get_local_config_info");
+        // Z远程协助: 与官方 F4 模式一致——lookup 用 NativeType(F5Native, 大写Void)，asFunction 用 Dart 类型(F5Dart, 小写void)。
+        _free_local_config_info = dylib
+            .lookup<NativeFunction<F5Native>>("free_local_config_info")
+            .asFunction<F5Dart>();
+        // Z远程协助: 同时保存底层指针，供后台 isolate 经地址重建调用(见 getLocalConfigInfoAsync)。
+        _get_local_config_info_ptr =
+            dylib.lookup<NativeFunction<F4>>("get_local_config_info");
+        _free_local_config_info_ptr =
+            dylib.lookup<NativeFunction<F5Native>>("free_local_config_info");
+      } catch (_) {
+        // 安卓/Web 未导出该符号，禁用「查看本机配置」。
+        _get_local_config_info = null;
+        _free_local_config_info = null;
+        _get_local_config_info_ptr = null;
+        _free_local_config_info_ptr = null;
+      }
+      try {
+        // Z远程协助: 输入授权码 FFI。
+        _rdc_auth_code = dylib.lookupFunction<F6Dart, F6>("rdc_auth_code");
+        _rdc_auth_code_free = dylib
+            .lookup<NativeFunction<F7Native>>("rdc_auth_code_free")
+            .asFunction<F7Dart>();
+      } catch (_) {
+        // web 等未导出该符号，禁用「输入授权」。
+        _rdc_auth_code = null;
+        _rdc_auth_code_free = null;
+      }
       try {
         // SYSTEM user failed
         _dir = (await getApplicationDocumentsDirectory()).path;

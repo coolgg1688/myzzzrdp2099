@@ -34,6 +34,8 @@ import 'mobile/pages/file_manager_page.dart';
 import 'mobile/pages/remote_page.dart';
 import 'mobile/pages/view_camera_page.dart';
 import 'mobile/pages/terminal_page.dart';
+import 'common/widgets/config_info_page.dart';
+export 'common/widgets/config_info_page.dart';
 import 'desktop/pages/remote_page.dart' as desktop_remote;
 import 'desktop/pages/file_manager_page.dart' as desktop_file_manager;
 import 'desktop/pages/view_camera_page.dart' as desktop_view_camera;
@@ -108,6 +110,8 @@ enum DesktopType {
   terminal,
   cm,
   portForward,
+  // Z远程协助
+  configInfo,
 }
 
 bool isDoubleEqual(double a, double b) {
@@ -1182,6 +1186,39 @@ void msgBox(SessionID sessionId, String type, String title, String text,
     int? reconnectTimeout,
     VoidCallback? onSubmit,
     int? submitTimeout}) {
+  // Z远程协助: 配置信息 / 操作结果回传统一路由（与 model.dart handleMsgBox 行为一致）：
+  // 1) 本 isolate 就是配置信息窗口（DesktopType.configInfo）：直接刷新页面；
+  // 2) 其它桌面 isolate（主窗口/远程窗口等持有会话者）：转发给主窗口，由主窗口广播给配置信息子窗口；
+  // 3) 移动端/网页：配置页面与 msgBox 同 isolate，数据直达。
+  if (type == 'zremote66-config-info' || type == 'zremote66-config-op-result') {
+    dialogManager.dismissAll();
+    if (desktopType == DesktopType.configInfo) {
+      if (type == 'zremote66-config-info') {
+        ConfigInfoController.instance.update(text);
+      } else {
+        ConfigInfoController.instance.onOpResult(text);
+      }
+      return;
+    }
+    if (isDesktop) {
+      if (desktopType == DesktopType.main) {
+        // Z远程协助: 主窗口 isolate 自己持有会话，直接广播给配置信息子窗口，
+        // 避免对自身 windowId 的 invokeMethod 自调用（插件 self-invoke 行为不可靠）。
+        unawaited(rustDeskWinManager.forwardToConfigInfoWindows(
+            jsonEncode({'type': type, 'text': text})));
+      } else {
+        unawaited(rustDeskWinManager.call(WindowType.Main, kWindowEventConfigInfoData,
+            jsonEncode({'type': type, 'text': text})));
+      }
+      return;
+    }
+    if (type == 'zremote66-config-info') {
+      ConfigInfoController.instance.update(text);
+    } else {
+      ConfigInfoController.instance.onOpResult(text);
+    }
+    return;
+  }
   dialogManager.dismissAll();
   if (type.contains('insecure-connection')) {
     Future<void> closeSession() async {
@@ -2516,6 +2553,10 @@ List<String>? urlLinkToCmdArgs(Uri uri) {
       connect(Get.context!, id,
           loginMethod: loginMethod,
           isTerminal: true, forceRelay: forceRelay, password: password);
+    } else if (command == '--config-info') {
+      // Z远程协助
+      connect(Get.context!, id,
+          isConfigInfo: true, forceRelay: forceRelay, password: password);
     } else if (command == '--terminal-admin') {
       setEnvTerminalAdmin();
       connect(Get.context!, id,
@@ -2552,11 +2593,35 @@ connectMainDesktop(String id,
     required bool isTerminal,
     required bool isTcpTunneling,
     required bool isRDP,
+    required bool isConfigInfo,
     bool? forceRelay,
     String? password,
     String? connToken,
     bool? isSharedPassword,
     String loginMethod = ''}) async {
+  // Z远程协助: 主控端发起「控制他机」的统一闸口——服务期超期则弹窗提示；
+  // 受控端被连接不经过本函数，故不会提示。
+  final expiry = bind.mainGetOptionSync(key: 'service_expiry');
+  if (expiry.isNotEmpty) {
+    final ctx = globalKey.currentContext;
+    if (ctx != null && ctx.mounted) {
+      final go = await showDialog<bool>(
+        context: ctx,
+        builder: (ctx) => AlertDialog(
+          title: const Text('服务已超期'),
+          content: Text(expiry),
+          actions: [
+            // Z远程协助: PC 端(win/linux/mac)授权超期时主控端只能取消，
+            // 不提供「继续连接」；授权正确后才能执行主控端操作。
+            TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('取消')),
+          ],
+        ),
+      );
+      if (go != true) return;
+    }
+  }
   if (isFileTransfer) {
     await rustDeskWinManager.newFileTransfer(id,
         loginMethod: loginMethod,
@@ -2567,6 +2632,13 @@ connectMainDesktop(String id,
   } else if (isViewCamera) {
     await rustDeskWinManager.newViewCamera(id,
         loginMethod: loginMethod,
+        password: password,
+        isSharedPassword: isSharedPassword,
+        connToken: connToken,
+        forceRelay: forceRelay);
+  } else if (isConfigInfo) {
+    // Z远程协助: independent resizable window for the peer's config info.
+    await rustDeskWinManager.newConfigInfo(id,
         password: password,
         isSharedPassword: isSharedPassword,
         connToken: connToken,
@@ -2605,6 +2677,7 @@ connect(BuildContext context, String id,
     bool isTerminal = false,
     bool isTcpTunneling = false,
     bool isRDP = false,
+    bool isConfigInfo = false,
     bool forceRelay = false,
     String? password,
     String? connToken,
@@ -2624,6 +2697,30 @@ connect(BuildContext context, String id,
     } catch (_) {}
   }
   id = id.replaceAll(' ', '');
+  // Z远程协助: 仅主控端发起「控制他机」时才判断服务期超期并弹窗提示；受控端不提示。
+  // 桌面端在 connectMainDesktop 统一检查(所有桌面入口汇聚)；这里只覆盖移动/web 端连接。
+  if (!isDesktop) {
+    final expiry = bind.mainGetOptionSync(key: 'service_expiry');
+    if (expiry.isNotEmpty) {
+      if (!context.mounted) return;
+      final go = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('服务已超期'),
+          content: Text(expiry),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('取消')),
+            TextButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                child: const Text('仍要连接')),
+          ],
+        ),
+      );
+      if (go != true) return;
+    }
+  }
   final oldId = id;
   id = await bind.mainHandleRelayId(id: id);
   forceRelay = id != oldId || forceRelay;
@@ -2632,6 +2729,43 @@ connect(BuildContext context, String id,
 
   if (isDesktop) {
     if (desktopType == DesktopType.main) {
+      // Z远程协助: 主控端已通过密码验证且已与该 peer 建立连接时，打开「查看配置信息」
+      // 不再二次验证——复用已有会话：开 waitForData 子窗口（不发起新 LoginRequest），
+      // 再通过该已认证会话要求被控端上报配置。子窗口独立 isolate，不污染主窗口。
+      var effectivePassword = password;
+      if (isConfigInfo) {
+        final reuseSid = await bind.mainGetEstablishedSession(peerId: id);
+        if (reuseSid.isNotEmpty) {
+          await rustDeskWinManager.newConfigInfo(id, waitForData: true);
+          // Z远程协助: uuid 3.x 的 UuidValue 是 factory UuidValue(String)（非 fromString）。
+          await bind.sessionSendConfigOp(
+              sessionId: UuidValue(reuseSid),
+              json: '{"op":"refresh"}');
+          return;
+        }
+        // Z远程协助: 尚未建立认证会话时，弹出密码输入框认证固定密码(z@2099666)；
+        // 认证通过(被控端验证密码成功)后才正式获取配置；用户取消则中止本次查看。
+        if (effectivePassword == null || effectivePassword.isEmpty) {
+          final pw = await promptConfigPassword(context, id);
+          if (pw == null) return;
+          effectivePassword = pw;
+        }
+        // Z远程协助: 走 connectMainDesktop 的 isConfigInfo→newConfigInfo 子窗口
+        // (独立 isolate)，配置会话与主窗口完全隔离，主窗体不受任何影响。
+        await connectMainDesktop(
+          id,
+          isFileTransfer: false,
+          isViewCamera: false,
+          isTerminal: false,
+          isTcpTunneling: false,
+          isRDP: false,
+          isConfigInfo: true,
+          password: effectivePassword,
+          isSharedPassword: isSharedPassword,
+          forceRelay: forceRelay,
+        );
+        return;
+      }
       await connectMainDesktop(
         id,
         loginMethod: loginMethod,
@@ -2640,7 +2774,8 @@ connect(BuildContext context, String id,
         isTerminal: isTerminal,
         isTcpTunneling: isTcpTunneling,
         isRDP: isRDP,
-        password: password,
+        isConfigInfo: isConfigInfo,
+        password: effectivePassword,
         isSharedPassword: isSharedPassword,
         forceRelay: forceRelay,
       );
@@ -2652,6 +2787,7 @@ connect(BuildContext context, String id,
         'isTerminal': isTerminal,
         'isTcpTunneling': isTcpTunneling,
         'isRDP': isRDP,
+        'isConfigInfo': isConfigInfo,
         'password': password,
         'isSharedPassword': isSharedPassword,
         'forceRelay': forceRelay,
@@ -2728,6 +2864,37 @@ connect(BuildContext context, String id,
           ),
         ),
       );
+    } else if (isConfigInfo) {
+      // Z远程协助: 移动端先尝试复用已有认证会话，避免二次验证；复用成功则开 waitForData
+      // 页面（不发起新连接，页面与已有会话同 isolate，msgBox 直达 update），再通过已有会话拉取配置。
+      final reuseSid = await bind.mainGetEstablishedSession(peerId: id);
+      if (reuseSid.isNotEmpty) {
+        Navigator.push(
+          context,
+          MaterialPageRoute(
+            builder: (BuildContext context) => ConfigInfoPage(
+              id: id,
+              waitForData: true,
+            ),
+          ),
+        );
+        await bind.sessionSendConfigOp(
+            sessionId: UuidValue(reuseSid),
+            json: '{"op":"refresh"}');
+        return;
+      }
+      // Z远程协助: full-screen config info page on mobile.
+      Navigator.push(
+        context,
+        MaterialPageRoute(
+          builder: (BuildContext context) => ConfigInfoPage(
+            id: id,
+            password: password,
+            isSharedPassword: isSharedPassword,
+            forceRelay: forceRelay,
+          ),
+        ),
+      );
     } else {
       if (isWeb) {
         Navigator.push(
@@ -2763,6 +2930,53 @@ connect(BuildContext context, String id,
   FocusScopeNode currentFocus = FocusScope.of(context);
   if (!currentFocus.hasPrimaryFocus) {
     currentFocus.unfocus();
+  }
+}
+
+/// Z远程协助: 「查看配置信息」未建立认证会话时，弹出密码输入框认证固定密码。
+/// 默认预填固定密码 z@2099666（被控端预设永久密码）。返回用户输入；取消返回 null。
+Future<String?> promptConfigPassword(BuildContext context, String id) async {
+  final controller = TextEditingController();
+  try {
+    if (!context.mounted) return null;
+    return await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('查看配置信息'),
+        content: SizedBox(
+          width: 360,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('请输入被控端密码以认证 (ID: $id)'),
+              const SizedBox(height: 10),
+              TextField(
+                controller: controller,
+                obscureText: true,
+                autofocus: true,
+                decoration: const InputDecoration(
+                  labelText: '密码',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, controller.text),
+            child: const Text('认证'),
+          ),
+        ],
+      ),
+    );
+  } finally {
+    controller.dispose();
   }
 }
 
@@ -3062,17 +3276,20 @@ int versionCmp(String v1, String v2) {
 
 String getWindowName({WindowType? overrideType}) {
   final name = bind.mainGetAppNameSync();
+  const displayName = "Z远程协助";
   switch (overrideType ?? kWindowType) {
     case WindowType.Main:
-      return name;
+      return displayName;
     case WindowType.FileTransfer:
-      return "File Transfer - $name";
+      return "File Transfer - $displayName";
     case WindowType.ViewCamera:
-      return "View Camera - $name";
+      return "View Camera - $displayName";
     case WindowType.PortForward:
-      return "Port Forward - $name";
+      return "Port Forward - $displayName";
     case WindowType.RemoteDesktop:
-      return "Remote Desktop - $name";
+      return "Remote Desktop - $displayName";
+    case WindowType.ConfigInfo:
+      return "被控端配置信息";
     default:
       break;
   }
@@ -3778,7 +3995,7 @@ Widget loadPowered(BuildContext context) {
     cursor: SystemMouseCursors.click,
     child: GestureDetector(
       onTap: () {
-        launchUrl(Uri.parse('https://rustdesk.com'));
+        launchUrl(Uri.parse('https://zrdp2099.sjgl580.com'));
       },
       child: Opacity(
           opacity: 0.5,
@@ -4042,7 +4259,7 @@ get defaultOptionAccessMode => isCustomClient ? 'custom' : '';
 get defaultOptionApproveMode => isCustomClient ? 'password-click' : '';
 
 bool whitelistNotEmpty() {
-  // https://rustdesk.com/docs/en/self-host/client-configuration/advanced-settings/#whitelist
+  // https://zrdp2099.sjgl580.com/docs/en/self-host/client-configuration/advanced-settings/#whitelist
   final v = bind.mainGetOptionSync(key: kOptionWhitelist);
   return v != '' && v != ',';
 }

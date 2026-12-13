@@ -75,10 +75,34 @@ class _DesktopHomePageState extends State<DesktopHomePage>
         block: _block, mask: true, use: canBeBlocked, child: child);
   }
 
+  // Z远程协助: 服务期超期横幅（读 cfg0 service_expiry，非空即显示）。
+  Widget _buildServiceExpiryBanner() {
+    final msg = bind.mainGetOptionSync(key: 'service_expiry');
+    if (msg.isEmpty) {
+      return const SizedBox.shrink();
+    }
+    return Container(
+      width: double.infinity,
+      margin: const EdgeInsets.only(bottom: 6),
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      decoration: BoxDecoration(
+        color: const Color(0xFFFFEBEE),
+        border: Border.all(color: const Color(0xFFE57373)),
+        borderRadius: BorderRadius.circular(4),
+      ),
+      child: Text(
+        msg,
+        style: const TextStyle(color: Color(0xFFB71C1C), fontSize: 11),
+      ),
+    );
+  }
+
   Widget buildLeftPane(BuildContext context) {
     final isIncomingOnly = bind.isIncomingOnly();
     final isOutgoingOnly = bind.isOutgoingOnly();
     final children = <Widget>[
+      // Z远程协助: 服务期超期提示已移至「主控端发起连接他机时」弹窗判断(connect())，
+      // 受控端/启动时不再常显横幅。
       if (!isOutgoingOnly) buildPresetPasswordWarning(),
       if (bind.isCustomClient())
         Align(
@@ -87,11 +111,15 @@ class _DesktopHomePageState extends State<DesktopHomePage>
         ),
       Align(
         alignment: Alignment.center,
-        child: loadLogo(),
+        // Z远程协助: 隐藏「你的桌面」上方的大 logo 图标(保留顶部 slogan)。
+        child: SizedBox.shrink(),
       ),
       buildTip(context),
       if (!isOutgoingOnly) buildIDBoard(context),
       if (!isOutgoingOnly) buildPasswordBoard(context),
+      // Z远程协助: 一次性密码下方另起一行的「查看本机配置」链接(win/linux/mac)。
+      // 该功能当前存在异常，暂隐藏；待修复后再恢复。
+      // if (!isOutgoingOnly) _buildLocalConfigLink(context),
       FutureBuilder<Widget>(
         future: Future.value(
             Obx(() => buildHelpCards(stateGlobal.updateUrl.value))),
@@ -386,6 +414,81 @@ class _DesktopHomePageState extends State<DesktopHomePage>
     );
   }
 
+  // Z远程协助: 一次性密码下方「查看本机配置」链接。点击后调用本机采集(无需认证)，
+  // 打开 configInfo 子窗口(独立 isolate)并广播本机 JSON，复用与远程「查看配置信息」
+  // 一致的展示链路，主窗口不受影响。采集带 10s 超时兜底。
+  Widget _buildLocalConfigLink(BuildContext context) {
+    final regTo = bind.mainGetOptionSync(key: 'license_reg_to');
+    return Align(
+      alignment: Alignment.centerLeft,
+      child: Padding(
+        padding: const EdgeInsets.only(left: 27, top: 5, bottom: 2),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            GestureDetector(
+              onTap: () => _showLocalConfig(),
+              child: Tooltip(
+                message: '查看本机配置',
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.memory, size: 16, color: MyTheme.accent),
+                    const SizedBox(width: 5),
+                    Text(
+                      '查看本机配置',
+                      style: TextStyle(
+                        fontSize: 13,
+                        color: MyTheme.accent,
+                        decoration: TextDecoration.underline,
+                        decorationColor: MyTheme.accent,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            if (regTo.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.only(top: 3),
+                child: Text(
+                  '授权：$regTo',
+                  style: TextStyle(fontSize: 12, color: MyTheme.accent),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _showLocalConfig() async {
+    try {
+      // Z远程协助: 先弹子窗口(占位 local=true, 不带 text)，再后台采集并广播，
+      // 避免 await 采集在 rust 侧卡住时 newConfigInfo 永不执行 → 「无法弹层显示」。
+      // 采集带 10s 超时兜底，超时给空数据仍保证弹层可关闭。
+      showToast('正在获取本机配置...');
+      final myId = gFFI.serverModel.serverId.text.trim();
+      final id = myId.isEmpty ? '本机' : myId;
+      await rustDeskWinManager.newConfigInfo(id, waitForData: true, localData: {
+        'type': 'zremote66-config-info',
+        'local': true,
+      });
+      final json = await platformFFI
+          .getLocalConfigInfoAsync()
+          .timeout(const Duration(seconds: 10), onTimeout: () => '');
+      if (json.isNotEmpty) {
+        // 兜底: 若子窗口因极早期竞态未收到数据，此广播补一发，不影响主流程。
+        await rustDeskWinManager.forwardToConfigInfoWindows(
+            {'type': 'zremote66-config-info', 'text': json, 'local': true});
+      }
+    } catch (e) {
+      debugPrint('查看本机配置失败: $e');
+      showToast('查看本机配置失败');
+    }
+  }
+
   buildTip(BuildContext context) {
     final isOutgoingOnly = bind.isOutgoingOnly();
     return Padding(
@@ -446,7 +549,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
       final isToUpdate = (isWindows || isMacOS) && bind.mainIsInstalled();
       String btnText = isToUpdate ? 'Update' : 'Download';
       GestureTapCallback onPressed = () async {
-        final Uri url = Uri.parse('https://rustdesk.com/download');
+        final Uri url = Uri.parse('https://zrdp2099.sjgl580.com/download');
         await launchUrl(url);
       };
       if (isToUpdate) {
@@ -558,13 +661,13 @@ class _DesktopHomePageState extends State<DesktopHomePage>
             "Warning", "wayland_experiment_tip", "", () async {},
             marginTop: LinuxCards.isEmpty ? 20.0 : 5.0,
             help: 'Help',
-            link: 'https://rustdesk.com/docs/en/client/linux/#x11-required'));
+            link: 'https://zrdp2099.sjgl580.com/docs/en/client/linux/#x11-required'));
       } else if (bind.mainIsLoginWayland()) {
         LinuxCards.add(buildInstallCard("Warning",
             "Login screen using Wayland is not supported", "", () async {},
             marginTop: LinuxCards.isEmpty ? 20.0 : 5.0,
             help: 'Help',
-            link: 'https://rustdesk.com/docs/en/client/linux/#login-screen'));
+            link: 'https://zrdp2099.sjgl580.com/docs/en/client/linux/#login-screen'));
       }
       if (LinuxCards.isNotEmpty) {
         return Column(
@@ -810,14 +913,18 @@ class _DesktopHomePageState extends State<DesktopHomePage>
         await rustDeskWinManager.registerActiveWindow(call.arguments["id"]);
       } else if (call.method == kWindowEventHide) {
         await rustDeskWinManager.unregisterActiveWindow(call.arguments['id']);
+      } else if (call.method == kWindowEventConfigInfoData) {
+        // Z远程协助: 主窗口收到「其它桌面 isolate」转发来的配置信息数据，广播给配置信息子窗口。
+        return await rustDeskWinManager.forwardToConfigInfoWindows(call.arguments);
       } else if (call.method == kWindowConnect) {
         await connectMainDesktop(
           call.arguments['id'],
-          isFileTransfer: call.arguments['isFileTransfer'],
-          isViewCamera: call.arguments['isViewCamera'],
-          isTerminal: call.arguments['isTerminal'],
-          isTcpTunneling: call.arguments['isTcpTunneling'],
-          isRDP: call.arguments['isRDP'],
+          isFileTransfer: call.arguments['isFileTransfer'] ?? false,
+          isViewCamera: call.arguments['isViewCamera'] ?? false,
+          isTerminal: call.arguments['isTerminal'] ?? false,
+          isTcpTunneling: call.arguments['isTcpTunneling'] ?? false,
+          isRDP: call.arguments['isRDP'] ?? false,
+          isConfigInfo: call.arguments['isConfigInfo'] ?? false,
           password: call.arguments['password'],
           forceRelay: call.arguments['forceRelay'],
           connToken: call.arguments['connToken'],

@@ -130,7 +130,7 @@ pub const SCRAP_OTHER_VERSION_OR_X11_REQUIRED: &str =
 pub const SCRAP_XDP_PORTAL_UNAVAILABLE: &str =
     "xdp-portal-unavailable";
 pub const SCRAP_X11_REQUIRED: &str = "x11 expected";
-pub const SCRAP_X11_REF_URL: &str = "https://rustdesk.com/docs/en/manual/linux/#x11-required";
+pub const SCRAP_X11_REF_URL: &str = "https://zrdp2099.sjgl580.com/docs/en/manual/linux/#x11-required";
 
 #[cfg(not(target_os = "linux"))]
 pub const AUDIO_BUFFER_MS: usize = 3000;
@@ -3876,25 +3876,35 @@ impl LoginConfigHandler {
         if self.skips_saved_password() {
             lr.password.clear();
         }
-        match self.conn_type {
-            ConnType::FILE_TRANSFER => lr.set_file_transfer(FileTransfer {
-                dir: self.get_remote_dir(),
-                show_hidden: !self.get_option("remote_show_hidden").is_empty(),
-                ..Default::default()
-            }),
-            ConnType::VIEW_CAMERA => lr.set_view_camera(Default::default()),
-            ConnType::PORT_FORWARD | ConnType::RDP => lr.set_port_forward(PortForward {
-                host: self.port_forward.0.clone(),
-                port: self.port_forward.1,
-                multiplex: self.port_forward_multiplex,
-                ..Default::default()
-            }),
-            ConnType::TERMINAL => {
-                let mut terminal = Terminal::new();
-                terminal.service_id = self.get_option(self.get_key_terminal_service_id());
-                lr.set_terminal(terminal);
+        // Z远程协助: a session flagged via the session-local option "zremote66_config_info" asks
+        // for a one-shot hardware/software info query. Transport uses the default conn_type
+        // (punch-hole/rendezvous unchanged); the LoginRequest union carries the fork-specific
+        // ZRemote66ConfigInfo variant at independent tag 28 (see message.proto), which does not
+        // touch any official upstream field. The option itself is viewer-local state and never
+        // goes online.
+        if self.get_option("zremote66_config_info") == "Y" {
+            lr.set_zremote66_config_info(Default::default());
+        } else {
+            match self.conn_type {
+                ConnType::FILE_TRANSFER => lr.set_file_transfer(FileTransfer {
+                    dir: self.get_remote_dir(),
+                    show_hidden: !self.get_option("remote_show_hidden").is_empty(),
+                    ..Default::default()
+                }),
+                ConnType::VIEW_CAMERA => lr.set_view_camera(Default::default()),
+                ConnType::PORT_FORWARD | ConnType::RDP => lr.set_port_forward(PortForward {
+                    host: self.port_forward.0.clone(),
+                    port: self.port_forward.1,
+                    multiplex: self.port_forward_multiplex,
+                    ..Default::default()
+                }),
+                ConnType::TERMINAL => {
+                    let mut terminal = Terminal::new();
+                    terminal.service_id = self.get_option(self.get_key_terminal_service_id());
+                    lr.set_terminal(terminal);
+                }
+                _ => {}
             }
-            _ => {}
         }
 
         let mut msg_out = Message::new();
@@ -4501,7 +4511,7 @@ lazy_static::lazy_static! {
             msgtype: "error",
             title: "Login Error",
             text: "Login screen using Wayland is not supported",
-            link: "https://rustdesk.com/docs/en/manual/linux/#login-screen",
+            link: "https://zrdp2099.sjgl580.com/docs/en/manual/linux/#login-screen",
             try_again: true,
         }), (LOGIN_MSG_NO_PASSWORD_ACCESS, LoginErrorMsgBox{
             msgtype: "wait-remote-accept-nook",

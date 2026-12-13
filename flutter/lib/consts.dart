@@ -53,6 +53,8 @@ const String kAppTypeDesktopFileTransfer = "file transfer";
 const String kAppTypeDesktopViewCamera = "view camera";
 const String kAppTypeDesktopPortForward = "port forward";
 const String kAppTypeDesktopTerminal = "terminal";
+// Z远程协助: independent resizable window for the peer's config info.
+const String kAppTypeDesktopConfigInfo = "config info";
 
 const String kWindowMainWindowOnTop = "main_window_on_top";
 const String kWindowRefreshCurrentUser = "refresh_current_user";
@@ -70,6 +72,8 @@ const String kWindowEventNewFileTransfer = "new_file_transfer";
 const String kWindowEventNewViewCamera = "new_view_camera";
 const String kWindowEventNewPortForward = "new_port_forward";
 const String kWindowEventNewTerminal = "new_terminal";
+// Z远程协助: open/bring-up the config-info sub-window.
+const String kWindowEventNewConfigInfo = "new_config_info";
 const String kWindowEventRestoreTerminalSessions = "restore_terminal_sessions";
 const String kWindowEventActiveSession = "active_session";
 const String kWindowEventActiveDisplaySession = "active_display_session";
@@ -81,6 +85,9 @@ const String kWindowEventSetFullscreen = "set_fullscreen";
 const String kWindowEventMoveTabToNewWindow = "move_tab_to_new_window";
 const String kWindowEventGetCachedSessionData = "get_cached_session_data";
 const String kWindowEventOpenMonitorSession = "open_monitor_session";
+// Z远程协助: 主窗口把被控端回传的配置信息/操作结果转发给配置信息子窗口的事件名。
+// arguments 为 JSON 字符串 {"type": "zremote66-config-info" | "zremote66-config-op-result", "text": "..."}。
+const String kWindowEventConfigInfoData = "config_info_data";
 
 const String kOptionViewStyle = "view_style";
 const String kOptionKeyboardMode = "keyboard_mode";

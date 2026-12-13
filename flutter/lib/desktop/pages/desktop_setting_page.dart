@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
@@ -2616,6 +2617,168 @@ class _About extends StatefulWidget {
 }
 
 class _AboutState extends State<_About> {
+  /// Z远程协助: 授权显示 state 字段——输入授权成功后由 state 驱动刷新，避免依赖 futureBuilder 重读/自动重启。
+  String _regTo = '';
+  String _svDate = '';
+  /// Z远程协助: 当前显示的本机 ID。重新生成成功后由它即时刷新，无需重进页面。
+  String _myId = '';
+  /// Z远程协助: 重新生成 ID 过程中置真，避免重复点击并发注册。
+  bool _regenBusy = false;
+
+  /// 生成一个符合会合服务器自定义 ID 规则的新 ID：
+  /// `is_valid_custom_id` 要求 `^[a-zA-Z][\w-]{5,15}$`，故用 z + 9 位数字（共 10 位）。
+  String _randomId() {
+    final rnd = Random.secure();
+    final digits = StringBuffer();
+    for (var i = 0; i < 9; i++) {
+      digits.write(rnd.nextInt(10));
+    }
+    return 'z$digits';
+  }
+
+  /// Z远程协助: 「重新生成ID」——生成随机 ID 并向会合服务器注册（native 侧
+  /// `mainChangeId` 成功后会把新 ID 写进本地配置，重启后仍是新 ID）。
+  /// 等待异步注册结果：空串为成功，其余为服务器/格式错误原因。
+  Future<void> _regenerateId(BuildContext context) async {
+    if (_regenBusy || isWeb) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('重新生成ID'),
+        content: const Text('将为当前设备生成一个新的 ID 并注册到服务器，'
+            '换 ID 后旧 ID 将无法再连接本机。是否继续？'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('确认'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+    setState(() => _regenBusy = true);
+    try {
+      final newId = _randomId();
+      await bind.mainChangeId(newId: newId);
+      var status = await bind.mainGetAsyncStatus();
+      // native 侧注册为后台线程，状态先置为 " "，完成后写入结果。
+      var waited = 0;
+      while (status == ' ' && waited < 150) {
+        await Future.delayed(const Duration(milliseconds: 200));
+        status = await bind.mainGetAsyncStatus();
+        waited++;
+      }
+      if (status.isEmpty) {
+        if (mounted) setState(() => _myId = newId);
+        showToast('ID 已更新：$newId');
+      } else if (status == ' ') {
+        showToast('重新生成ID超时，请稍后在主界面查看 ID');
+      } else {
+        showToast('重新生成ID失败：$status');
+      }
+    } catch (e) {
+      showToast('重新生成ID失败：$e');
+    } finally {
+      if (mounted) setState(() => _regenBusy = false);
+    }
+  }
+  /// Z远程协助: 「输入授权」弹层——输入加密后的注册码，调 native FFI 解密+写库+刷新授权。
+  /// 弹窗为父窗口宽高的 70% 并居中，输入框占弹窗宽度的 90%。确认后实时刷新授权，
+  /// 若未能刷新到新授权，则自动重启自身进程。
+  /// 注意: 不能用裸 `Dialog`(与 common.dart 自定义 Dialog<T> 冲突, 导致 web 编译失败), 改用 AlertDialog。
+  void _showAuthInput(BuildContext context) {
+    final controller = TextEditingController();
+    showDialog(
+      context: context,
+      builder: (ctx) {
+        // Z远程协助: 弹窗相对整个父窗口计算，最小 800x500（不超过父窗口）。
+        final pw = MediaQuery.sizeOf(ctx).width;
+        final ph = MediaQuery.sizeOf(ctx).height;
+        final sw = (pw * 0.7 < 800) ? (800 < pw ? 800.0 : pw) : pw * 0.7;
+        final sh = (ph * 0.7 < 500) ? (500 < ph ? 500.0 : ph) : ph * 0.7;
+        return Center(
+          child: SizedBox(
+            width: sw,
+            height: sh,
+            child: AlertDialog(
+              title: const Text('输入授权'),
+              content: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  FractionallySizedBox(
+                    widthFactor: 0.9,
+                    child: TextField(
+                      controller: controller,
+                      maxLines: 4,
+                      autofocus: true,
+                      decoration: const InputDecoration(hintText: '粘贴授权码'),
+                    ),
+                  ),
+                ],
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx),
+                  child: const Text('取消'),
+                ),
+                TextButton(
+                  onPressed: () {
+                    final code = controller.text.trim();
+                    if (code.isEmpty) {
+                      showToast('请输入授权码');
+                      return;
+                    }
+                    // Z远程协助: 先验证再关窗——失败/异常 toast 并留在弹窗可重输，成功才 pop。
+                    String res;
+                    try {
+                      res = gFFI.authCode(code);
+                    } catch (e) {
+                      res = '授权失败：$e';
+                    }
+                    // Z远程协助: 只有以「授权：」成功前缀开头的才算成功；其余一律判失败，
+                    // 避免「写入数据库失败」这类错误串因不含「授权失败」而被误当成功（假成功→关闭丢失授权）。
+                    if (!res.startsWith('授权：')) {
+                      showToast(res.startsWith('授权失败') ? res : '授权失败：$res');
+                      return;
+                    }
+                    showToast('授权成功：$res');
+                    Navigator.pop(ctx);
+                    // Z远程协助: 授权成功即同步刷新本页授权显示(state 驱动)，不自动重启进程。
+                    if (context.mounted) {
+                      setState(() {
+                        _regTo = bind.mainGetOptionSync(key: 'license_reg_to');
+                        _svDate = bind.mainGetOptionSync(key: 'license_sv_date');
+                      });
+                    }
+                    // 兜底: 500ms 后再读一次同步到界面；如仍读不到新值，仅提示
+                    // "重启应用生效"，不再自动重启进程(避免误判导致反复重启)。
+                    Future.delayed(const Duration(milliseconds: 500), () {
+                      if (!context.mounted) return;
+                      final r = bind.mainGetOptionSync(key: 'license_reg_to');
+                      final s = bind.mainGetOptionSync(key: 'license_sv_date');
+                      if (r != _regTo || s != _svDate) {
+                        setState(() {
+                          _regTo = r;
+                          _svDate = s;
+                        });
+                      }
+                    });
+                  },
+                  child: const Text('确认'),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return futureBuilder(future: () async {
@@ -2637,11 +2800,16 @@ class _AboutState extends State<_About> {
       final buildDate = data['buildDate'].toString();
       final fingerprint = data['fingerprint'].toString();
       final myId = data['myId'].toString();
+      // Z远程协助: 优先用 state(输入授权后即时刷新)，否则回退读 OPTIONS 缓存。
+      final regToVal =
+          _regTo.isNotEmpty ? _regTo : bind.mainGetOptionSync(key: 'license_reg_to');
+      final svDateVal =
+          _svDate.isNotEmpty ? _svDate : bind.mainGetOptionSync(key: 'license_sv_date');
       const linkStyle = TextStyle(decoration: TextDecoration.underline);
       final scrollController = ScrollController();
       return SingleChildScrollView(
         controller: scrollController,
-        child: _Card(title: translate('About RustDesk'), children: [
+        child: _Card(title: '关于 Z远程协助', children: [
           Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -2651,6 +2819,20 @@ class _AboutState extends State<_About> {
               SelectionArea(
                   child: Text('${translate('Version')}: $version')
                       .marginSymmetric(vertical: 4.0)),
+              if (regToVal.isNotEmpty)
+                SelectionArea(
+                    child: Text('授权：$regToVal;  服务期至：$svDateVal')
+                        .marginSymmetric(vertical: 4.0))
+              else
+                SelectionArea(
+                    child: Text('服务期至：$svDateVal')
+                        .marginSymmetric(vertical: 4.0)),
+              // Z远程协助: 输入授权入口(字体颜色同口号底色蓝)。
+              InkWell(
+                  onTap: () => _showAuthInput(context),
+                  child: Text('输入授权',
+                      style: linkStyle.copyWith(color: const Color(0xFF2c8cff)))
+                      .marginSymmetric(vertical: 4.0)),
               SelectionArea(
                   child: Text('${translate('Build Date')}: $buildDate')
                       .marginSymmetric(vertical: 4.0)),
@@ -2659,11 +2841,23 @@ class _AboutState extends State<_About> {
                     child: Text('${translate('Fingerprint')}: $fingerprint')
                         .marginSymmetric(vertical: 4.0)),
               SelectionArea(
-                  child: Text('${translate('ID')}: $myId')
+                  child: Text('${translate('ID')}: ${_myId.isNotEmpty ? _myId : myId}')
                       .marginSymmetric(vertical: 4.0)),
+              // Z远程协助: 重新生成 ID 入口（web 端不支持，隐藏）。
+              if (!isWeb)
+                InkWell(
+                    onTap: _regenBusy ? null : () => _regenerateId(context),
+                    child: Text(
+                      _regenBusy ? '正在重新生成ID…' : '重新生成ID',
+                      style: linkStyle.copyWith(
+                          color: const Color(0xFF2c8cff),
+                          decoration: _regenBusy
+                              ? TextDecoration.none
+                              : TextDecoration.underline),
+                    ).marginSymmetric(vertical: 4.0)),
               InkWell(
                   onTap: () {
-                    launchUrlString('https://rustdesk.com/privacy.html');
+                    launchUrlString('https://zrdp2099.sjgl580.com/privacy.html');
                   },
                   child: Text(
                     translate('Privacy Statement'),
@@ -2671,7 +2865,7 @@ class _AboutState extends State<_About> {
                   ).marginSymmetric(vertical: 4.0)),
               InkWell(
                   onTap: () {
-                    launchUrlString('https://rustdesk.com');
+                    launchUrlString('https://zrdp2099.sjgl580.com');
                   },
                   child: Text(
                     translate('Website'),
@@ -2689,11 +2883,13 @@ class _AboutState extends State<_About> {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(
-                            'Copyright © ${DateTime.now().toString().substring(0, 4)} Purslane Tech Pte. Ltd.\n$license',
+                            'Copyright © ${DateTime.now().toString().substring(0, 4)} Z远程协助\n$license',
                             style: const TextStyle(color: Colors.white),
                           ),
                           Text(
-                            translate('Slogan_tip'),
+                            bind.mainGetOptionSync(key: 'slogan').isNotEmpty
+                                ? bind.mainGetOptionSync(key: 'slogan')
+                                : translate('Slogan_tip'),
                             style: TextStyle(
                                 fontWeight: FontWeight.w800,
                                 color: Colors.white),

@@ -38,7 +38,7 @@ class SettingsPage extends StatefulWidget implements PageShape {
   State<SettingsPage> createState() => _SettingsState();
 }
 
-const url = 'https://rustdesk.com/';
+const url = 'https://zrdp2099.sjgl580.com/';
 
 enum KeepScreenOn {
   never,
@@ -284,6 +284,91 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
     } else {
       return false;
     }
+  }
+
+  /// Z远程协助: 「输入授权」弹层——输入加密后的注册码，调 native FFI 解密+写库+刷新授权。
+  /// 标准 AlertDialog：内容用 SingleChildScrollView 防键盘遮挡，取消/确认按钮放系统
+  /// actions 区(随键盘自动上移、永不遮挡)，确认用大号 FilledButton 确保点击必命中。
+  /// 移动端 get_option 直读 CONFIG2.options，确认授权后 setState 即可实时刷新(无需重启进程)。
+  /// 注意: 不能用裸 `Dialog`(与 common.dart 自定义 Dialog<T> 冲突, 导致 web 编译失败), 用 AlertDialog。
+  void _showAuthInput(BuildContext context) {
+    final controller = TextEditingController();
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('输入授权'),
+        contentPadding:
+            const EdgeInsets.fromLTRB(20, 12, 20, 0),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                '请粘贴加密后的授权码：',
+                style: TextStyle(fontSize: 14, color: Colors.black54),
+              ),
+              const SizedBox(height: 10),
+              FractionallySizedBox(
+                widthFactor: 1,
+                child: TextField(
+                  controller: controller,
+                  maxLines: 4,
+                  minLines: 2,
+                  autofocus: true,
+                  keyboardType: TextInputType.multiline,
+                  textInputAction: TextInputAction.newline,
+                  decoration: const InputDecoration(
+                    hintText: '粘贴授权码',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+        actionsPadding:
+            const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('取消'),
+          ),
+          const SizedBox(width: 4),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              minimumSize: const Size(96, 44),
+            ),
+            onPressed: () {
+              final code = controller.text.trim();
+              if (code.isEmpty) {
+                showToast('请输入授权码');
+                return;
+              }
+              // Z远程协助: 先验证再关窗——任何异常/失败都 toast 并留在弹窗可重输，
+              // 成功才 pop。避免"先 pop + 外部 context.mounted 提前 return +
+              // 同步 FFI 抛异常被吞"导致的点确认无反馈。
+              String res;
+              try {
+                res = gFFI.authCode(code);
+              } catch (e) {
+                res = '授权失败：$e';
+              }
+              // Z远程协助: 只有以「授权：」成功前缀开头的才算成功；其余一律判失败，
+              // 避免「写入数据库失败」这类错误串因不含「授权失败」而被误当成功（假成功→关闭丢失授权）。
+              if (!res.startsWith('授权：')) {
+                showToast(res.startsWith('授权失败') ? res : '授权失败：$res');
+                return; // 保持弹窗，可重新输入
+              }
+              showToast('授权成功：$res');
+              Navigator.pop(ctx);
+              if (context.mounted) setState(() {});
+            },
+            child: const Text('确认'),
+          ),
+        ],
+      ),
+    );
   }
 
   @override
@@ -1066,12 +1151,40 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
                 title: Text('${translate('Version')}: $version'),
                 value: Padding(
                   padding: EdgeInsets.symmetric(vertical: 8),
-                  child: Text('rustdesk.com',
+                  child: Text('zrdp2099.sjgl580.com',
                       style: TextStyle(
                         decoration: TextDecoration.underline,
                       )),
                 ),
                 leading: Icon(Icons.info)),
+            // Z远程协助: 授权显示(能解密才显示;失败按编译日+30天服务期显示)。setState 后实时刷新。
+            SettingsTile(
+                title: Text('授权情况'),
+                value: Padding(
+                  padding: EdgeInsets.symmetric(vertical: 8),
+                  child: Builder(builder: (_) {
+                    final regTo =
+                        bind.mainGetOptionSync(key: 'license_reg_to');
+                    final svDate =
+                        bind.mainGetOptionSync(key: 'license_sv_date');
+                    return Text(regTo.isEmpty
+                        ? '服务期至：$svDate'
+                        : '授权：$regTo;  服务期至：$svDate');
+                  }),
+                ),
+                leading: Icon(Icons.verified_user)),
+            // Z远程协助: 输入授权码入口(文字颜色同口号底色蓝)。
+            SettingsTile(
+                onPressed: (context) => _showAuthInput(context),
+                title: Text('输入授权'),
+                value: Padding(
+                  padding: EdgeInsets.symmetric(vertical: 8),
+                  child: Text('点击输入授权码',
+                      style: TextStyle(
+                          decoration: TextDecoration.underline,
+                          color: const Color(0xFF2c8cff))),
+                ),
+                leading: Icon(Icons.key)),
             SettingsTile(
                 title: Text(translate("Build Date")),
                 value: Padding(
@@ -1099,7 +1212,7 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
             SettingsTile(
               title: Text(translate("Privacy Statement")),
               onPressed: (context) =>
-                  launchUrlString('https://rustdesk.com/privacy.html'),
+                  launchUrlString('https://zrdp2099.sjgl580.com/privacy.html'),
               leading: Icon(Icons.privacy_tip),
             )
           ],
@@ -1212,12 +1325,12 @@ void showAbout(OverlayDialogManager dialogManager) {
         Text('Version: $version'),
         InkWell(
             onTap: () async {
-              const url = 'https://rustdesk.com/';
+              const url = 'https://zrdp2099.sjgl580.com/';
               await launchUrl(Uri.parse(url));
             },
             child: Padding(
               padding: EdgeInsets.symmetric(vertical: 8),
-              child: Text('rustdesk.com',
+              child: Text('zrdp2099.sjgl580.com',
                   style: TextStyle(
                     decoration: TextDecoration.underline,
                   )),

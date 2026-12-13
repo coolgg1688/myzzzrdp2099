@@ -127,6 +127,9 @@ class RustdeskImpl {
     return 0;
   }
 
+  // Z远程协助: web 端不采集本机硬件，返回空串(主界面按钮在 web 隐藏/无效)。
+  String getLocalConfigInfo({dynamic hint}) => '';
+
   String sessionAddExistedSync(
       {required String id,
       required UuidValue sessionId,
@@ -203,6 +206,20 @@ class RustdeskImpl {
       {required UuidValue sessionId, required String arg, dynamic hint}) {
     return Future(
         () => js.context.callMethod('getByName', ['option:session', arg]));
+  }
+
+  // Z远程协助: config-info ops (uninstall / service start-stop / refresh) are
+  // desktop/mobile FFI only; the web bridge is inert (the v1 JS client is the
+  // actual web client), so surface a clear error instead of hanging the page.
+  Future<String> sessionSendConfigOp(
+      {required UuidValue sessionId, required String json, dynamic hint}) {
+    throw UnimplementedError("sessionSendConfigOp");
+  }
+
+  // Z远程协助: web v1 客户端不复用桌面会话，恒返回空串，使 connect() 走原有「新建会话」流程。
+  Future<String> mainGetEstablishedSession(
+      {required String peerId, dynamic hint}) {
+    return Future(() => '');
   }
 
   Future<void> sessionLogin(

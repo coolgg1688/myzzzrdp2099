@@ -578,6 +578,8 @@ abstract class BasePeerCard extends StatelessWidget {
     final List<MenuEntryBase<String>> menuItems = [
       _connectAction(context),
       _transferFileAction(context),
+      // Z远程协助: 对端配置信息窗口
+      _configInfoAction(context),
       if (!isViewCameraMenuHidden()) _viewCameraAction(context),
       if (!isTerminalMenuHidden()) _terminalAction(context),
     ];
@@ -615,6 +617,7 @@ abstract class BasePeerCard extends StatelessWidget {
     bool isTerminal = false,
     bool isTerminalRunAsAdmin = false,
     String loginMethod = '',
+    bool isConfigInfo = false,
   }) {
     return MenuEntryButton<String>(
       childBuilder: (TextStyle? style) => Text(title, style: style),
@@ -632,6 +635,7 @@ abstract class BasePeerCard extends StatelessWidget {
           isRDP: isRDP,
           isTerminal: isTerminal || isTerminalRunAsAdmin,
           loginMethod: loginMethod,
+          isConfigInfo: isConfigInfo,
         );
       },
       padding: menuPadding,
@@ -701,6 +705,16 @@ abstract class BasePeerCard extends StatelessWidget {
       context,
       translate('Transfer file'),
       isFileTransfer: true,
+    );
+  }
+
+  // Z远程协助: insert after "传输文件", before "查看摄像头".
+  @protected
+  MenuEntryBase<String> _configInfoAction(BuildContext context) {
+    return _connectCommonAction(
+      context,
+      '查看配置信息',
+      isConfigInfo: true,
     );
   }
 
@@ -1578,7 +1592,8 @@ void connectInPeerTab(BuildContext context, Peer peer, PeerTabIndex tab,
     bool isTcpTunneling = false,
     bool isRDP = false,
     bool isTerminal = false,
-    String loginMethod = ''}) async {
+    String loginMethod = '',
+    bool isConfigInfo = false}) async {
   var password = '';
   bool isSharedPassword = false;
   if (tab == PeerTabIndex.ab) {
@@ -1613,5 +1628,6 @@ void connectInPeerTab(BuildContext context, Peer peer, PeerTabIndex tab,
       isTerminal: isTerminal,
       isViewCamera: isViewCamera,
       isTcpTunneling: isTcpTunneling,
-      isRDP: isRDP);
+      isRDP: isRDP,
+      isConfigInfo: isConfigInfo);
 }

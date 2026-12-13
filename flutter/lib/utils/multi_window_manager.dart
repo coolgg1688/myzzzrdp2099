@@ -18,6 +18,8 @@ enum WindowType {
   ViewCamera,
   PortForward,
   Terminal,
+  // Z远程协助: peer config info window.
+  ConfigInfo,
   Unknown
 }
 
@@ -36,6 +38,8 @@ extension Index on int {
         return WindowType.PortForward;
       case 5:
         return WindowType.Terminal;
+      case 6:
+        return WindowType.ConfigInfo;
       default:
         return WindowType.Unknown;
     }
@@ -65,6 +69,8 @@ class RustDeskMultiWindowManager {
   final List<int> _viewCameraWindows = List.empty(growable: true);
   final List<int> _portForwardWindows = List.empty(growable: true);
   final List<int> _terminalWindows = List.empty(growable: true);
+  // Z远程协助
+  final List<int> _configInfoWindows = List.empty(growable: true);
 
   moveTabToNewWindow(int windowId, String peerId, String sessionId,
       WindowType windowType) async {
@@ -399,6 +405,74 @@ class RustDeskMultiWindowManager {
     return MultiWindowCallResult(windowId, null);
   }
 
+  // Z远程协助: 打开/复用一个独立可调大小的配置信息子窗口。
+  // waitForData=true 表示主控端已有该 peer 的认证会话（密码已通过），
+  // 子窗口不再发起新的 LoginRequest，仅等待主窗口通过 kWindowEventConfigInfoData 转发数据。
+  Future<MultiWindowCallResult> newConfigInfo(
+    String remoteId, {
+    String? password,
+    bool? isSharedPassword,
+    bool? forceRelay,
+    String? connToken,
+    bool waitForData = false,
+    // Z远程协助: 本机「查看本机配置」——主窗口 isolate 已同步拿到本机 JSON，
+    // 随窗口参数直接带给子窗口，避免依赖 kWindowEventConfigInfoData 广播的时序竞态
+    // (子窗口 MessageHandler 未就绪即广播会导致数据丢失 → 白屏一直转圈)。
+    Map<String, dynamic>? localData,
+  }) async {
+    // Z远程协助: 逆序复用已存在的配置信息窗口；对已关闭但残留的 windowId 做容错清理，
+    // 避免 invokeMethod 抛 MissingPluginException/PlatformException 导致菜单点击无响应。
+    for (final windowId in _configInfoWindows.reversed.toList()) {
+      try {
+        if (await DesktopMultiWindow.invokeMethod(
+            windowId, kWindowEventActiveSession, remoteId)) {
+          // 复用已有窗口时，若携带本机数据则直接补发，确保不因复用漏数据。
+          if (localData != null) {
+            try {
+              await DesktopMultiWindow.invokeMethod(
+                  windowId, kWindowEventConfigInfoData, localData);
+            } catch (_) {}
+          }
+          return MultiWindowCallResult(windowId, null);
+        }
+      } catch (_) {
+        _configInfoWindows.remove(windowId);
+      }
+    }
+    var params = {
+      "type": WindowType.ConfigInfo.index,
+      "id": remoteId,
+      "password": password,
+      "forceRelay": forceRelay,
+      "isSharedPassword": isSharedPassword,
+      "connToken": connToken,
+      // Z远程协助: waitForData=true 时子窗口不发起新连接，仅复用已有会话的数据通道。
+      "waitForData": waitForData,
+    };
+    // Z远程协助: 本机数据随窗口参数直达子窗口，子窗口 initState 直接渲染，无广播竞态。
+    if (localData != null) params.addAll(localData);
+    final msg = jsonEncode(params);
+    final windowId = await newSessionWindow(
+        WindowType.ConfigInfo, remoteId, msg, _configInfoWindows, false);
+    return MultiWindowCallResult(windowId, null);
+  }
+
+  // Z远程协助: 返回当前所有配置信息子窗口 id 的只读副本，供主窗口把被控端回传的数据广播给它们。
+  List<int> getConfigInfoWindows() => List.of(_configInfoWindows);
+
+  // Z远程协助: 把被控端回传的配置信息/操作结果 JSON 广播给所有配置信息子窗口；
+  // 逆序尝试，任一窗口成功送达即返回 true。供主窗口 isolate 直接调用（避免对自身
+  // windowId 的 invokeMethod 自调用，desktop_multi_window 插件对 self-invoke 行为不可靠）。
+  Future<bool> forwardToConfigInfoWindows(dynamic args) async {
+    for (final wId in _configInfoWindows.reversed.toList()) {
+      try {
+        await DesktopMultiWindow.invokeMethod(wId, kWindowEventConfigInfoData, args);
+        return true;
+      } catch (_) {}
+    }
+    return false;
+  }
+
   Future<MultiWindowCallResult> call(
       WindowType type, String methodName, dynamic args) async {
     final wnds = _findWindowsByType(type);
@@ -431,6 +505,8 @@ class RustDeskMultiWindowManager {
         return _portForwardWindows;
       case WindowType.Terminal:
         return _terminalWindows;
+      case WindowType.ConfigInfo:
+        return _configInfoWindows;
       case WindowType.Unknown:
         break;
     }
@@ -455,6 +531,10 @@ class RustDeskMultiWindowManager {
         break;
       case WindowType.Terminal:
         _terminalWindows.clear();
+        break;
+      case WindowType.ConfigInfo:
+        _configInfoWindows.clear();
+        break;
       case WindowType.Unknown:
         break;
     }

@@ -1746,6 +1746,68 @@ pub extern "C" fn session_get_rgba(session_uuid_str: *const char, display: usize
     std::ptr::null()
 }
 
+/// Z远程协助: 本机「查看本机配置」入口。返回 collect_config_info() 的 C 字符串，
+/// 调用方(Dart)负责释放；采集内部已全链路 catch_unwind，永不 panic。
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+#[no_mangle]
+pub extern "C" fn get_local_config_info() -> *mut std::os::raw::c_char {
+    use std::ffi::CString;
+    let s = crate::platform::hardware::collect_config_info();
+    match CString::new(s) {
+        Ok(c) => c.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+/// Z远程协助: 释放 get_local_config_info 返回的 CString(与分配端 CString::into_raw 配套，
+/// 必须由同一 Rust 分配器释放——Dart 侧不可用 C malloc free，否则堆损坏导致进程退出)。
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+#[no_mangle]
+pub extern "C" fn free_local_config_info(ptr: *mut std::os::raw::c_char) {
+    if ptr.is_null() {
+        return;
+    }
+    unsafe {
+        drop(std::ffi::CString::from_raw(ptr));
+    }
+}
+
+/// Z远程协助: 输入授权码。接收 AES 密文(CString)，解密+UPSERT cfg0 后返回结果
+/// CString(成功为「授权：…；服务期至：…」，失败以「授权失败：」开头)。调用方负责释放。
+#[cfg(not(target_arch = "wasm32"))]
+#[no_mangle]
+pub extern "C" fn rdc_auth_code(code: *const std::os::raw::c_char) -> *mut std::os::raw::c_char {
+    use std::ffi::{CStr, CString};
+    let msg = if code.is_null() {
+        "授权失败：空输入".to_owned()
+    } else {
+        let s = match unsafe { CStr::from_ptr(code) }.to_str() {
+            Ok(s) => s.to_owned(),
+            Err(_) => "授权失败：编码错误".to_owned(),
+        };
+        match crate::ui_interface::auth_code(s) {
+            Ok(m) => m,
+            Err(e) => format!("授权失败：{e}"),
+        }
+    };
+    match CString::new(msg) {
+        Ok(c) => c.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+/// Z远程协助: 释放 rdc_auth_code 返回的 CString(同一 Rust 分配器)。
+#[cfg(not(target_arch = "wasm32"))]
+#[no_mangle]
+pub extern "C" fn rdc_auth_code_free(ptr: *mut std::os::raw::c_char) {
+    if ptr.is_null() {
+        return;
+    }
+    unsafe {
+        drop(std::ffi::CString::from_raw(ptr));
+    }
+}
+
 pub fn session_next_rgba(session_id: SessionID, display: usize) {
     if let Some(s) = sessions::get_session_by_session_id(&session_id) {
         return s.ui_handler.next_rgba(display);
@@ -2133,6 +2195,26 @@ pub mod sessions {
                 .ui_handler
                 .push_event::<&str>("close_connection", &[], &[]);
         }
+    }
+
+    /// Z远程协助: 获取指定 peer 已建立（已认证且连接已连接）会话的 session id，供「查看配置信息」复用已有已认证会话而非重新登录。
+    /// 返回第一个 session handler 的 id；若无已连接会话则返回 None。
+    pub fn get_established_session_id(peer_id: &str, conn_type: ConnType) -> Option<SessionID> {
+        let sessions = SESSIONS.read().unwrap();
+        let s = sessions.get(&(peer_id.to_owned(), conn_type))?;
+        if !s.connection_round_state.lock().unwrap().is_connected() {
+            return None;
+        }
+        // Z远程协助: 先存入局部变量再返回，避免尾表达式临时 guard 的生命周期借用问题（E0597）。
+        let id = s
+            .ui_handler
+            .session_handlers
+            .read()
+            .unwrap()
+            .keys()
+            .next()
+            .cloned();
+        id
     }
 
     #[inline]

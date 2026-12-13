@@ -392,6 +392,8 @@ pub struct Connection<'a> {
     file_transfer: Option<(String, bool)>,
     view_camera: bool,
     terminal: bool,
+    // Z远程协助: one-shot hardware/software info query (no screen/camera/shell).
+    config_info: bool,
     port_forward_socket: Option<Framed<TcpStream, BytesCodec>>,
     port_forward_mux: Option<super::port_forward_mux::PortForwardMux>,
     port_forward_address: String,
@@ -639,6 +641,7 @@ impl Connection<'_> {
             file_transfer: None,
             view_camera: false,
             terminal: false,
+            config_info: false,
             port_forward_socket: None,
             port_forward_mux: None,
             port_forward_address: "".to_owned(),
@@ -2208,10 +2211,10 @@ impl Connection<'_> {
         #[allow(unused_mut)]
         let mut wait_session_id_confirm = false;
         #[cfg(windows)]
-        if !self.terminal {
+        if !self.terminal && !self.config_info {
             self.handle_windows_specific_session(&mut pi, &mut wait_session_id_confirm);
         }
-        if self.file_transfer.is_some() || self.terminal {
+        if self.file_transfer.is_some() || self.terminal || self.config_info {
             res.set_peer_info(pi);
         } else if self.view_camera {
             let supported_encoding = scrap::codec::Encoder::supported_encoding();
@@ -2320,6 +2323,11 @@ impl Connection<'_> {
         msg_out.set_login_response(res);
         self.send(msg_out).await;
         self.update_scoped_login_options().await;
+        if self.config_info {
+            // Z远程协助: authenticated — collect local info and ship it back as a
+            // MessageBox. No screen/camera/shell service is started for this scope.
+            self.send_config_info_response().await;
+        }
         if let Some((dir, show_hidden)) = self.file_transfer.clone() {
             self.keyboard = false;
             let is_existing_dir = !dir.is_empty() && std::path::Path::new(&dir).is_dir();
@@ -2362,6 +2370,22 @@ impl Connection<'_> {
         true
     }
 
+    // Z远程协助: collect local hardware/software info and deliver it through the
+    // existing MessageBox channel. Collection is fully fallible and never panics.
+    async fn send_config_info_response(&mut self) {
+        let json = crate::platform::hardware::collect_config_info();
+        let mb = MessageBox {
+            msgtype: "zremote66-config-info".to_owned(),
+            title: "Z远程协助".to_owned(),
+            text: json,
+            link: "".to_owned(),
+            ..Default::default()
+        };
+        let mut msg_out = Message::new();
+        msg_out.set_message_box(mb);
+        self.send(msg_out).await;
+    }
+
     fn try_sub_camera_displays(&mut self) {
         if let Some(s) = self.server.upgrade() {
             let mut s = s.write().unwrap();
@@ -2377,6 +2401,7 @@ impl Connection<'_> {
             && !self.is_port_forward()
             && !self.view_camera
             && !self.terminal
+            && !self.config_info
     }
 
     #[inline]
@@ -2903,6 +2928,7 @@ impl Connection<'_> {
         self.file_transfer = None;
         self.view_camera = false;
         self.terminal = false;
+        self.config_info = false;
         self.port_forward_address.clear();
         self.terminal_persistent = false;
     }
@@ -2954,6 +2980,10 @@ impl Connection<'_> {
                 push(&port.to_le_bytes());
                 push(&[*multiplex as u8]);
             }
+            Some(login_request::Union::Zremote66ConfigInfo(_)) => {
+                // zremote66 独立 tag-28 机制 (见 message.proto), 不碰官方字段
+                push(b"zremote66_config_info");
+            }
             // Variants this build does not know execute as remote, so they latch as remote.
             None | Some(_) => push(b"remote"),
         }
@@ -2967,6 +2997,7 @@ impl Connection<'_> {
             Some(login_request::Union::ViewCamera(_)) => "view_camera",
             Some(login_request::Union::Terminal(_)) => "terminal",
             Some(login_request::Union::PortForward(_)) => "port_forward",
+            Some(login_request::Union::Zremote66ConfigInfo(_)) => "zremote66_config_info",
             _ => "remote",
         }
     }
@@ -3117,6 +3148,12 @@ impl Connection<'_> {
                     }
                     let (addr, _is_rdp) = Self::normalize_port_forward_target(&mut pf);
                     self.port_forward_address = addr;
+                }
+                Some(login_request::Union::Zremote66ConfigInfo(_)) => {
+                    // Z远程协助: read-only info query over the fork-specific tag-28 union
+                    // variant (see message.proto). No permission key of its own;
+                    // password authentication below is the only gate, unchanged.
+                    self.config_info = true;
                 }
                 _ => {
                     if !self.check_privacy_mode_on().await {
@@ -3427,6 +3464,35 @@ impl Connection<'_> {
                         self.input_pointer(pde, self.inner.id());
                     }
                     self.update_auto_disconnect_timer();
+                }
+                // Z远程协助: zremote66 配置操作请求在任意已认证会话中生效（config_info 会话 + 普通已认证 remote 会话），
+                // 未认证连接一律忽略。支持主控端在已有已认证会话时直接要求被控端上报配置。
+                Some(message::Union::MessageBox(mb)) => {
+                    if self.authorized && mb.msgtype == "zremote66-config-op" {
+                        let text = mb.text.clone();
+                        let mut inner = self.inner.clone();
+                        tokio::spawn(async move {
+                            // execute_op may block or pop a native auth dialog; run it off the
+                            // connection task so the message loop is not stalled.
+                            let result = tokio::task::spawn_blocking(move || {
+                                crate::platform::hardware_ops::execute_op(&text)
+                            })
+                            .await
+                            .unwrap_or_else(|_| {
+                                crate::platform::hardware_ops::fail_result("操作执行失败".to_owned())
+                            });
+                            let mb = MessageBox {
+                                msgtype: "zremote66-config-op-result".to_owned(),
+                                title: "Z远程协助".to_owned(),
+                                text: result,
+                                link: "".to_owned(),
+                                ..Default::default()
+                            };
+                            let mut msg_out = Message::new();
+                            msg_out.set_message_box(mb);
+                            inner.send(msg_out.into());
+                        });
+                    }
                 }
                 #[cfg(any(target_os = "ios"))]
                 Some(message::Union::KeyEvent(..)) => {}
@@ -4110,7 +4176,9 @@ impl Connection<'_> {
                     }
                     Some(misc::Union::RestartRemoteDevice(_)) => {
                         #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                        if self.restart {
+                        // Z远程协助: config_info(查看配置信息)会话已通过固定密码验证，
+                        // 视同已授权重启；普通会话仍需 self.restart 权限开关。
+                        if self.restart || self.config_info {
                             // force_reboot, not work on linux vm and macos 14
                             #[cfg(any(target_os = "linux", target_os = "windows"))]
                             match system_shutdown::force_reboot() {

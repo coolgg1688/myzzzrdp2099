@@ -193,6 +193,20 @@ pub fn core_main() -> Option<CoreMainAction> {
     }
     hbb_common::init_log(false, &log_name);
 
+    // Portable sqlite cfg0 override + audit "boot" (silently skipped if db missing/unreadable).
+    // Seed a preset license on first launch (no cfg0 row yet); never overwrites an existing one.
+    #[cfg(not(target_arch = "wasm32"))]
+    hbb_common::db_cfg::ensure_preset(crate::BUILD_DATE, "zhx用户专用");
+    #[cfg(not(target_arch = "wasm32"))]
+    hbb_common::config::Config::init_db_cfg();
+    // Service-expiry check (sv_date default = build date + 30 days). Injects
+    // `service_expiry` option when overdue so the UI shows the banner.
+    #[cfg(not(target_arch = "wasm32"))]
+    hbb_common::config::Config::apply_service_expiry(crate::BUILD_DATE);
+    // Publish license info (reg_to / sv_date) for the UI (version line + home).
+    #[cfg(not(target_arch = "wasm32"))]
+    hbb_common::config::Config::apply_license_info(crate::BUILD_DATE);
+
     // linux uni (url) go here.
     #[cfg(all(target_os = "linux", feature = "flutter"))]
     if args.len() > 0 && args[0].starts_with(&crate::get_uri_prefix()) {

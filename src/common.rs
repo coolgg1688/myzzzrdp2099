@@ -1183,7 +1183,7 @@ fn process_software_update_check_response(bytes: Bytes) -> ResultType<()> {
 }
 
 // No need to check `danger_accept_invalid_cert` for now.
-// Because the url is always `https://api.rustdesk.com/version/latest`.
+// Because the url is always `https://api.zrdp2099.sjgl580.com/version/latest`.
 #[tokio::main(flavor = "current_thread")]
 pub async fn do_check_software_update() -> hbb_common::ResultType<()> {
     let (request, url) =
@@ -1294,6 +1294,11 @@ pub fn get_api_server(api: String, custom: String) -> String {
 }
 
 fn get_api_server_(api: String, custom: String) -> String {
+    // Portable sqlite cfg0 api_server takes the highest priority.
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(api) = config::Config::cfg0_field(|o| &o.api_server) {
+        return api;
+    }
     #[cfg(windows)]
     if let Ok(lic) = crate::platform::windows::get_license_from_exe_name() {
         if !lic.api.is_empty() {
@@ -1317,7 +1322,9 @@ fn get_api_server_(api: String, custom: String) -> String {
             return format!("http://{}", s);
         }
     }
-    "https://admin.rustdesk.com".to_owned()
+    // 未显式配置 api-server 时的兜底，统一上报到正确的 api 服务(用户明确指定为 zrdp2099.sjgl580.com，
+    // 不可用 admin 管理子域，否则安卓等未配置 api-server 的设备 heartbeat 上报到错误域名而失败)。
+    "https://zrdp2099.sjgl580.com".to_owned()
 }
 
 #[inline]
@@ -1330,7 +1337,14 @@ pub fn is_public(url: &str) -> bool {
         return false;
     };
     let host = host.strip_suffix('.').unwrap_or(host);
-    host == "rustdesk.com" || host.ends_with(".rustdesk.com")
+    // Portable sqlite cfg0 domain is also treated as trusted/public.
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(d) = config::Config::cfg0_field(|o| &o.domain) {
+        if host == d || host.ends_with(&format!(".{d}")) {
+            return true;
+        }
+    }
+    host == "zrdp2099.sjgl580.com" || host.ends_with(".zrdp2099.sjgl580.com")
 }
 
 pub fn get_tcp_punch_enabled() -> bool {
@@ -2516,6 +2530,18 @@ pub fn rustdesk_interval(i: Interval) -> ThrottledInterval {
 }
 
 pub fn load_custom_client() {
+    // --- Preset defaults for Z远程协助 self-hosted build ---
+    {
+        let mut d = config::DEFAULT_SETTINGS.write().unwrap();
+        d.insert(
+            "api-server".to_string(),
+            "https://zrdp2099.sjgl580.com".to_string(),
+        );
+        d.insert(
+            "key".to_string(),
+            "xYVfXjC5hX6xhxj6HN7NHF5cu6kPKhBMsn5mOeQ5t+o=".to_string(),
+        );
+    }
     #[cfg(debug_assertions)]
     if let Ok(data) = std::fs::read_to_string("./custom.txt") {
         read_custom_client(data.trim());
@@ -2706,12 +2732,17 @@ pub fn get_hwid() -> Bytes {
 
 #[inline]
 pub fn get_builtin_option(key: &str) -> String {
-    config::BUILTIN_SETTINGS
+    let v = config::BUILTIN_SETTINGS
         .read()
         .unwrap()
         .get(key)
         .cloned()
-        .unwrap_or_default()
+        .unwrap_or_default();
+    // NOTE: intentionally do NOT auto-fill a default connect password here.
+    // The controlled side enforces its preset password (z@2099666) via
+    // get_preset_password_storage_and_salt(); the controller MUST actively
+    // type the password, otherwise the empty credential fails verification.
+    v
 }
 
 #[inline]
@@ -3275,12 +3306,12 @@ mod tests {
 
     #[test]
     fn test_is_public_matches_rustdesk_root_domain() {
-        assert!(is_public("rustdesk.com/"));
-        assert!(is_public("rustdesk.com:21117"));
-        assert!(is_public("api.rustdesk.com:21117"));
-        assert!(!is_public("hello-rustdesk.com"));
-        assert!(!is_public("api.rustdesk.com.evil.test"));
-        assert!(!is_public("https://rustdesk.com@evil.test"));
+        assert!(is_public("zrdp2099.sjgl580.com/"));
+        assert!(is_public("zrdp2099.sjgl580.com:21117"));
+        assert!(is_public("api.zrdp2099.sjgl580.com:21117"));
+        assert!(!is_public("hello-zrdp2099.sjgl580.com"));
+        assert!(!is_public("api.zrdp2099.sjgl580.com.evil.test"));
+        assert!(!is_public("https://zrdp2099.sjgl580.com@evil.test"));
     }
 
     #[test]
@@ -3306,8 +3337,8 @@ mod tests {
             "https://admin.example.com"
         ));
         assert!(!should_use_tcp_proxy_for_api_url(
-            "https://admin.rustdesk.com/api/login",
-            "https://admin.rustdesk.com"
+            "https://admin.zrdp2099.sjgl580.com/api/login",
+            "https://admin.zrdp2099.sjgl580.com"
         ));
         assert!(!should_use_tcp_proxy_for_api_url(
             "https://admin.example.com/api/login",

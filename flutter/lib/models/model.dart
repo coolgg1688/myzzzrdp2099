@@ -895,6 +895,59 @@ class FfiModel with ChangeNotifier {
     final text = evt['text'];
     final link = evt['link'];
 
+    // Z远程协助: 配置信息 / 操作结果回传统一路由：
+    // 1) 本 isolate 就是配置信息窗口（DesktopType.configInfo）：直接刷新页面；
+    // 2) 其它桌面 isolate（主窗口/远程窗口等持有会话者）：本 isolate 没有配置信息页面，
+    //    把 JSON 转发给主窗口，由主窗口广播给对应的配置信息子窗口；
+    // 3) 移动端/网页：配置页面与 msgBox 同 isolate，数据直达。
+    if (type == 'zremote66-config-info' ||
+        type == 'zremote66-config-op-result') {
+      dialogManager.dismissAll();
+      if (desktopType == DesktopType.configInfo) {
+        if (type == 'zremote66-config-info') {
+          ConfigInfoController.instance.update(text ?? '');
+        } else {
+          ConfigInfoController.instance.onOpResult(text ?? '');
+        }
+        return;
+      }
+      if (isDesktop) {
+        if (desktopType == DesktopType.main) {
+          // Z远程协助: 主窗口 isolate 自己持有会话，直接广播给配置信息子窗口，
+          // 避免对自身 windowId 的 invokeMethod 自调用（插件 self-invoke 行为不可靠）。
+          unawaited(rustDeskWinManager.forwardToConfigInfoWindows(
+              jsonEncode({'type': type, 'text': text ?? ''})));
+        } else {
+          unawaited(rustDeskWinManager.call(WindowType.Main,
+              kWindowEventConfigInfoData, jsonEncode({'type': type, 'text': text ?? ''})));
+        }
+        return;
+      }
+      if (type == 'zremote66-config-info') {
+        ConfigInfoController.instance.update(text ?? '');
+      } else {
+        ConfigInfoController.instance.onOpResult(text ?? '');
+      }
+      return;
+    }
+
+    // Z远程协助: this isolate hosts ONLY the config-info page — there is no remote
+    // desktop UI, no password dialog, no accept prompt. Any other MessageBox event
+    // here is a connection-level outcome (peer offline, wrong password, permission
+    // denied, login rejected). Dismiss the "正在连接" loading and surface the reason
+    // on the page instead of popping a blocking dialog that would hang the window.
+    if (desktopType == DesktopType.configInfo) {
+      dialogManager.dismissAll();
+      // Z远程协助: 密码错误(re-input-password)在配置信息窗口里保持密码输入界面，
+      // 由页面弹出密码框让用户重输后再连；其余连接级错误在页面内展示原因。
+      if (type == 're-input-password') {
+        ConfigInfoController.instance.onPasswordError();
+      } else {
+        ConfigInfoController.instance.onConnectionError(title, text);
+      }
+      return;
+    }
+
     // The peer-gone detector reconnects under `restarting-show` rather than an error title, so
     // it needs naming here too. By its own title, not the type: an explicitly restarted remote
     // device reaches the same type from a path this change does not touch.
@@ -2281,6 +2334,14 @@ class CanvasModel with ChangeNotifier {
   bool _bumpMouseIsWorking = true;
   ViewStyle _lastViewStyle = ViewStyle.defaultViewStyle();
 
+  // Z远程协助/zremote66: one-time auto preset of the initial view style.
+  // On the first frame of a connection, the initial display mode is chosen
+  // automatically (fit-to-window when the remote is larger than the local
+  // canvas in either dimension, original/100% otherwise). This runs at most
+  // once per session; afterwards the user's manual menu/shortcut choice and
+  // any later resize must never be overridden. Reset in clear() per session.
+  bool _initialViewStylePresetDone = false;
+
   Timer? _timerMobileFocusCanvasCursor;
   Timer? _timerMobileRestoreCanvasOffset;
   Offset? _offsetBeforeMobileSoftKeyboard;
@@ -2394,7 +2455,52 @@ class CanvasModel with ChangeNotifier {
 
   updateSize() => _size = getSize();
 
+  /// Z远程协助/zremote66: automatically pick the initial display mode once,
+  /// at the moment the remote picture first shows.
+  ///
+  /// - Remote (controlled) width OR height exceeds the local (controller)
+  ///   canvas size in the corresponding dimension -> [kRemoteViewStyleAdaptive]
+  ///   (fit to window, auto-scaled).
+  /// - Remote width AND height are both <= the local canvas ->
+  ///   [kRemoteViewStyleOriginal] (100%, no scaling).
+  ///
+  /// This only runs when BOTH the remote resolution (FFI.rect, set once the
+  /// peer display info / first frame arrives) and the local canvas size
+  /// (window/page area, via updateSize/getSize) are known. It is guarded
+  /// by _initialViewStylePresetDone so it fires at most once per session; it
+  /// intentionally does NOT re-run on later window resizes, display switches, or
+  /// manual menu/shortcut changes.
+  Future<void> _presetInitialViewStyleOnce() async {
+    if (_initialViewStylePresetDone) return;
+    final ffi = parent.target;
+    if (ffi == null) return;
+    // Scope this to remote-desktop sessions only; do not auto-preset the view
+    // style for view-camera / file-transfer / port-forward / terminal sessions.
+    if (ffi.connType != ConnType.defaultConn) return;
+    // Remote resolution not known yet -> wait for a later updateViewStyle call.
+    final rect = ffi.ffiModel.rect;
+    if (rect == null) return;
+    // Refresh local canvas area; skip until it has actually been laid out.
+    updateSize();
+    if (size.width <= 0 || size.height <= 0) return;
+
+    final remoteW = rect.width;
+    final remoteH = rect.height;
+    final desired = (remoteW > size.width || remoteH > size.height)
+        ? kRemoteViewStyleAdaptive
+        : kRemoteViewStyleOriginal;
+
+    final current = await bind.sessionGetViewStyle(sessionId: sessionId);
+    if (current != desired) {
+      await bind.sessionSetViewStyle(sessionId: sessionId, value: desired);
+    }
+    _initialViewStylePresetDone = true;
+  }
+
   updateViewStyle({refreshMousePos = true, notify = true}) async {
+    // Z远程协助: apply the one-time initial preset before reading the stored
+    // style, so the same updateViewStyle() invocation then renders it.
+    await _presetInitialViewStyleOnce();
     final style = await bind.sessionGetViewStyle(sessionId: sessionId);
     if (style == null) {
       return;
@@ -2785,6 +2891,8 @@ class CanvasModel with ChangeNotifier {
     _scale = 1.0;
     _locked = false;
     _lastViewStyle = ViewStyle.defaultViewStyle();
+    // Z远程协助: allow a fresh one-time preset on the next connection.
+    _initialViewStylePresetDone = false;
     _timerMobileFocusCanvasCursor?.cancel();
     _timerMobileRestoreCanvasOffset?.cancel();
     _offsetBeforeMobileSoftKeyboard = null;
@@ -4110,6 +4218,10 @@ class FFI {
         name: PeersModelName.lan, loadEvent: LoadEvent.lan, getInitPeers: null);
   }
 
+  /// Z远程协助: 输入授权码(加密后的注册码)→rust 解密+UPSERT cfg0+刷新授权选项，
+  /// 返回结果字符串(成功为「授权：…；服务期至：…」，失败以「授权失败：」开头)。
+  String authCode(String code) => platformFFI.authCode(code);
+
   /// Mobile reuse FFI
   void mobileReset() {
     ffiModel.resetRestartReconnectState();
@@ -4128,6 +4240,7 @@ class FFI {
     bool isPortForward = false,
     bool isRdp = false,
     bool isTerminal = false,
+    bool isConfigInfo = false,
     String? switchUuid,
     String? password,
     bool? isSharedPassword,
@@ -4184,6 +4297,15 @@ class FFI {
         connToken: connToken,
         loginMethod: loginMethod,
       );
+      // Z远程协助: deterministically (re)set the config-info flag on EVERY new
+      // session, so a prior "Y" never leaks into a later plain connection. The
+      // Rust side uses this session-local option to decide whether to attach the
+      // fork-specific ZRemote66ConfigInfo union variant (independent tag 28, see
+      // message.proto); the option itself never goes online.
+      bind.sessionPeerOption(
+          sessionId: sessionId,
+          name: "zremote66_config_info",
+          value: isConfigInfo ? "Y" : "");
     } else if (display != null) {
       if (displays == null) {
         debugPrint(
