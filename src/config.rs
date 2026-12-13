@@ -1323,56 +1323,68 @@ impl Config {
         std::cmp::max(CONFIG2.read().unwrap().serial, SERIAL)
     }
 
-    #[cfg(any(target_os = "android", target_os = "ios"))]
+    /// ID 统一自动生成，不再允许使用主机名当作 ID（主机名会重复，也不满足纯数字要求）。
     fn gen_id() -> Option<String> {
         Self::get_auto_id()
     }
 
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    fn gen_id() -> Option<String> {
-        let hostname_as_id = BUILTIN_SETTINGS
-            .read()
-            .unwrap()
-            .get(keys::OPTION_ALLOW_HOSTNAME_AS_ID)
-            .map(|v| option2bool(keys::OPTION_ALLOW_HOSTNAME_AS_ID, v))
-            .unwrap_or(false);
-        if hostname_as_id {
-            match whoami::fallible::hostname() {
-                Ok(h) => Some(h.replace(" ", "-")),
-                Err(e) => {
-                    log::warn!("Failed to get hostname, \"{}\", fallback to auto id", e);
-                    Self::get_auto_id()
-                }
-            }
-        } else {
-            Self::get_auto_id()
+    /// 基于本机硬件指纹 + 一次性随机盐生成 6~9 位纯数字 ID。
+    ///
+    /// 组成：
+    ///  - machine_uid()：SMBIOS UUID / 主板序列号派生的硬件指纹
+    ///  - 主机名 + 目标架构 + 操作系统：补充机器特征
+    ///  - 32 字节系统级随机盐：让同型号、同镜像克隆出来的机器也拿到不同 ID，
+    ///    避免老方案（MAC 掩码）在批量装机时撞号。
+    ///
+    /// 结果由 `Config::get_id` 落盘持久化，之后不再变化，相当于「一次生成、终身唯一」。
+    fn get_auto_id() -> Option<String> {
+        use rand::RngCore;
+        use sha2::{Digest, Sha256};
+
+        let mut salt = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut salt);
+
+        let mut hasher = Sha256::new();
+        hasher.update(machine_uid::get().unwrap_or_default().as_bytes());
+        hasher.update(b"|");
+        hasher.update(whoami::fallible::hostname().unwrap_or_default().as_bytes());
+        hasher.update(b"|");
+        hasher.update(std::env::consts::ARCH.as_bytes());
+        hasher.update(b"|");
+        hasher.update(std::env::consts::OS.as_bytes());
+        hasher.update(b"|");
+        hasher.update(&salt);
+        let digest = hasher.finalize();
+
+        // edition 2018：手工拼 u64，避免引入 TryInto
+        let mut n: u64 = 0;
+        for b in &digest[0..8] {
+            n = (n << 8) | (*b as u64);
         }
+        // 6..=9 位；长度也由哈希决定
+        let digits = 6 + (n % 4) as u32;
+        n /= 4;
+        let min = 10u64.pow(digits - 1);
+        let id = min + n % (9 * min);
+        log::info!(
+            "Generated hardware-based id {} ({} digits, machine_uid={})",
+            id,
+            digits,
+            !machine_uid::get().unwrap_or_default().is_empty()
+        );
+        Some(id.to_string())
     }
 
-    fn get_auto_id() -> Option<String> {
-        #[cfg(any(target_os = "android", target_os = "ios"))]
-        {
-            return Some(
-                rand::thread_rng()
-                    .gen_range(1_000_000_000..2_000_000_000)
-                    .to_string(),
-            );
+    /// 旧 1.x 方案的 ID：MAC 地址第 2..6 字节拼成 u32 后掩到 29 位。
+    /// 仅用于升级时识别「老 ID」，把它一次性迁移成新的硬件随机 ID。
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn legacy_mac_id() -> Option<String> {
+        let ma = mac_address::get_mac_address().ok().flatten()?;
+        let mut id = 0u32;
+        for x in &ma.bytes()[2..] {
+            id = (id << 8) | (*x as u32);
         }
-
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        {
-            let mut id = 0u32;
-            if let Ok(Some(ma)) = mac_address::get_mac_address() {
-                for x in &ma.bytes()[2..] {
-                    id = (id << 8) | (*x as u32);
-                }
-                id &= 0x1FFFFFFF;
-                log::info!("Generated id {}", id);
-                Some(id.to_string())
-            } else {
-                None
-            }
-        }
+        Some((id & 0x1FFF_FFFF).to_string())
     }
 
     pub fn get_auto_password(length: usize) -> String {
@@ -1486,12 +1498,8 @@ impl Config {
     }
 
     pub fn is_disable_change_id() -> bool {
-        BUILTIN_SETTINGS
-            .read()
-            .unwrap()
-            .get(keys::OPTION_DISABLE_CHANGE_ID)
-            .map(|v| v == "Y")
-            .unwrap_or(false)
+        // zremote66：ID 一律由程序按硬件指纹自动生成，禁止用户/命令行手工改 ID
+        true
     }
 
     pub fn is_disable_unlock_pin() -> bool {
@@ -1505,6 +1513,17 @@ impl Config {
 
     pub fn get_id() -> String {
         let mut id = CONFIG.read().unwrap().id.clone();
+        // 升级迁移：老的 MAC 掩码 ID 一次性换成新的硬件随机 ID
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            if !id.is_empty() && Config::legacy_mac_id().as_deref() == Some(id.as_str()) {
+                log::info!("Migrating legacy MAC-based id {} to hardware-based id", id);
+                if let Some(new_id) = Config::gen_id() {
+                    Config::set_id(&new_id);
+                    id = new_id;
+                }
+            }
+        }
         if id.is_empty() {
             if let Some(tmp) = Config::gen_id() {
                 id = tmp;
