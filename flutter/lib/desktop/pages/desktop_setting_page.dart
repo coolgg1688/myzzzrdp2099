@@ -1049,11 +1049,11 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
                 permissions(context),
                 password(context),
                 _Card(title: '2FA', children: [tfa()]),
-                if (!isChangeIdDisabled())
-                  _Card(title: 'ID', children: [changeId()]),
                 more(context),
               ]),
             ),
+            // zremote66: 「生成新 ID」不受安装版安全设置锁定影响，安装与否都可生成
+            if (!isChangeIdDisabled()) _Card(title: 'ID', children: [changeId()]),
           ],
         )).marginOnly(bottom: _kListViewBottomMargin);
   }
@@ -1202,8 +1202,7 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
     return ChangeNotifierProvider.value(
         value: gFFI.serverModel,
         child: Consumer<ServerModel>(builder: ((context, model, child) {
-          return _Button('生成新 ID', changeIdDialog,
-              enabled: !locked && model.connectStatus > 0);
+          return _Button('生成新 ID', changeIdDialog, enabled: true);
         })));
   }
 

@@ -1047,6 +1047,10 @@ async fn handle(data: Data, stream: &mut Connection) {
                         Config::set_key_confirmed(false);
                         Config::set_id(&value);
                     }
+                } else if name == "key_confirmed" {
+                    // zremote66: 生成新 ID 后由 UI 通过 IPC 标记公钥已确认，
+                    // 避免安装版/守护进程模式下被"确认新 ID"流程拦住。
+                    Config::set_key_confirmed(value != "0");
                 } else if name == "temporary-password" {
                     password::update_temporary_password();
                 } else if name == "permanent-password" {

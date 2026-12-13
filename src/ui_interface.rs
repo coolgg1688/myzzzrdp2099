@@ -968,14 +968,39 @@ pub fn regen_id() -> String {
         if new_id == old_id {
             continue;
         }
-        // 1) 落盘新 ID，并标记为已确认（避免弹出"确认新 ID"）
-        Config::set_id(&new_id);
-        Config::set_key_confirmed(true);
-        // 2) 校验确实写入
-        let written = Config::get_id();
-        if written != new_id {
-            regen_log(&format!("ERR: persist failed, got {}", written));
-            return format!("ERR:Persist id failed (got {})", written);
+        // 1) 落盘新 ID
+        //
+        // 安装版（Windows 安装包 / Linux deb / macOS .app + daemon）下 UI 进程与
+        // 核心进程是分离的：只写本进程内存里的 Config 副本，核心仍用旧 ID 注册，
+        // 表现为"生成成功但 ID 无效、像被锁死"。所以桌面端一律走 IPC 让核心
+        // 自己写配置（与官方 change_id 一致），再回读校验。
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            if let Err(e) = crate::ipc::set_config("id", new_id.clone()) {
+                regen_log(&format!("ERR: ipc set id failed: {}", e));
+                return format!("ERR:{}", e);
+            }
+            // 标记公钥已确认，避免弹"确认新 ID"
+            let _ = crate::ipc::set_config("key_confirmed", "1".to_owned());
+            // 2) 回读校验（以核心进程为准）
+            let written = crate::ipc::get_id();
+            if written != new_id {
+                regen_log(&format!("ERR: readback mismatch, got {}", written));
+                return format!("ERR:Persist id failed (got {})", written);
+            }
+            // 本进程缓存同步，保证界面刷新后显示一致
+            Config::set_key_confirmed(true);
+            Config::set_id(&new_id);
+        }
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        {
+            Config::set_id(&new_id);
+            Config::set_key_confirmed(true);
+            let written = Config::get_id();
+            if written != new_id {
+                regen_log(&format!("ERR: persist failed, got {}", written));
+                return format!("ERR:Persist id failed (got {})", written);
+            }
         }
         // 3) 重启会合连接，让核心用新 ID 重新 register_pk 到 ID 服务器
         crate::rendezvous_mediator::RendezvousMediator::restart();
