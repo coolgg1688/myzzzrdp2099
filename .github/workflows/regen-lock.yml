@@ -1,0 +1,37 @@
+name: Regen Cargo.lock
+
+# 仅用于 zremote66 定制分支：把定制依赖（1.5.5 上游 lock 未包含）以最小改动并入 Cargo.lock。
+# 只做依赖解析（cargo metadata），不编译、不构建，产物即 Cargo.lock。
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  regen:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+
+      - name: Resolve lockfile (minimal changes)
+        run: |
+          cargo metadata --format-version 1 > /dev/null
+          echo "--- rustdesk package entries ---"
+          grep -n -A1 'name = "rustdesk' Cargo.lock | head -20
+
+      - name: Upload Cargo.lock
+        uses: actions/upload-artifact@v4
+        with:
+          name: cargo-lock
+          path: Cargo.lock
+          if-no-files-found: error
