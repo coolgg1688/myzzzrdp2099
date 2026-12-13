@@ -142,17 +142,6 @@ const HKLM_PREFIX: &str = "HKEY_LOCAL_MACHINE\\";
 /// decoupled from `crate::get_app_name()` (= zremote66.exe / service / registry name).
 pub const SHORTCUT_NAME: &str = "z远程协助";
 
-fn validate_install_app_name(app_name: &str) -> ResultType<()> {
-    if app_name.is_empty()
-        || !app_name
-            .chars()
-            .all(|character| character.is_ascii_alphanumeric() || character == '-')
-    {
-        bail!("Application name must match [a-zA-Z0-9-]+");
-    }
-    Ok(())
-}
-
 pub fn get_focused_display(displays: Vec<DisplayInfo>) -> Option<usize> {
     unsafe {
         let hwnd = GetForegroundWindow();
