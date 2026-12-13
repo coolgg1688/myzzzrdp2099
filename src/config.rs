@@ -1374,6 +1374,11 @@ impl Config {
         Some(id.to_string())
     }
 
+    /// 供 UI「生成新 ID」调用：直接产出一个新的硬件随机 ID（不落盘，由调用方注册成功后写入）。
+    pub fn gen_random_id() -> Option<String> {
+        Self::get_auto_id()
+    }
+
     /// 旧 1.x 方案的 ID：MAC 地址第 2..6 字节拼成 u32 后掩到 29 位。
     /// 仅用于升级时识别「老 ID」，把它一次性迁移成新的硬件随机 ID。
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
