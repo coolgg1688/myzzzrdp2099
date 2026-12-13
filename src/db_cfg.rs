@@ -10,6 +10,12 @@
 //!   zrdb_cfg(uid PK, type VARCHAR(32), cfgs TEXT, status SMALLINT DEFAULT 1)
 //!   zrdp_log(uid PK, type VARCHAR(32), newtime DATETIME)
 //!
+//! Windows also mirrors the authorization into the *current user* registry
+//! `HKCU\Software\zremote66\License` (one REG_SZ per field). Reads prefer the
+//! registry (always writable for the logged-on user, independent of any file
+//! ACL) and fall back to sqlite only when the registry holds no record; writes
+//! update both stores so the two never drift.
+//!
 //! The default config row has `type='cfg0'`. Its `cfgs` is AES-256-CBC (PKCS7)
 //! encrypted JSON. Key = hex(MD5("zhx@@13030882113")) (32 bytes), IV = the same
 //! literal (16 bytes). If the DB is missing, unreadable, or decryption fails,
@@ -201,6 +207,292 @@ fn dir_is_writable(dir: &Path) -> bool {
     ok
 }
 
+// ---------------------------------------------------------------------------
+// Field access helpers (shared by the sqlite reader and the registry mirror)
+// ---------------------------------------------------------------------------
+
+/// Every override field, in a stable order. Adding a field only needs an entry
+/// here plus a matching arm in `ov_get` / `ov_set`.
+const OV_FIELDS: [&str; 11] = [
+    "id_server",
+    "relay_server",
+    "api_server",
+    "public_key",
+    "slogan",
+    "domain",
+    "app_name",
+    "permanent_password",
+    "reg_to",
+    "reg_date",
+    "sv_date",
+];
+
+fn ov_get<'a>(o: &'a CfgOverrides, name: &str) -> Option<&'a String> {
+    match name {
+        "id_server" => o.id_server.as_ref(),
+        "relay_server" => o.relay_server.as_ref(),
+        "api_server" => o.api_server.as_ref(),
+        "public_key" => o.public_key.as_ref(),
+        "slogan" => o.slogan.as_ref(),
+        "domain" => o.domain.as_ref(),
+        "app_name" => o.app_name.as_ref(),
+        "permanent_password" => o.permanent_password.as_ref(),
+        "reg_to" => o.reg_to.as_ref(),
+        "reg_date" => o.reg_date.as_ref(),
+        "sv_date" => o.sv_date.as_ref(),
+        _ => None,
+    }
+}
+
+fn ov_set(o: &mut CfgOverrides, name: &str, v: Option<String>) {
+    match name {
+        "id_server" => o.id_server = v,
+        "relay_server" => o.relay_server = v,
+        "api_server" => o.api_server = v,
+        "public_key" => o.public_key = v,
+        "slogan" => o.slogan = v,
+        "domain" => o.domain = v,
+        "app_name" => o.app_name = v,
+        "permanent_password" => o.permanent_password = v,
+        "reg_to" => o.reg_to = v,
+        "reg_date" => o.reg_date = v,
+        "sv_date" => o.sv_date = v,
+        _ => {}
+    }
+}
+
+/// True when at least one non-empty field is present (i.e. the record carries
+/// real registration data rather than an empty shell).
+fn ov_has_any(o: &CfgOverrides) -> bool {
+    OV_FIELDS
+        .iter()
+        .any(|n| ov_get(o, n).map_or(false, |s| !s.is_empty()))
+}
+
+/// Overlay `b` onto `a`: every non-empty field of `b` wins, `a` fills the rest.
+fn ov_merge(a: &CfgOverrides, b: &CfgOverrides) -> CfgOverrides {
+    let mut out = a.clone();
+    for n in OV_FIELDS.iter() {
+        if let Some(v) = ov_get(b, n).filter(|s| !s.is_empty()) {
+            ov_set(&mut out, n, Some(v.clone()));
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Per-user registry mirror (Windows): HKCU\Software\zremote66\License
+// ---------------------------------------------------------------------------
+//
+// Why: an installed build under `C:\Program Files` may leave every file-based
+// store read-only for a standard user, and even `%ProgramData%` can be locked
+// down on managed machines. `HKCU` is always writable for the logged-on user,
+// so it is the most reliable place to keep the authorization and it is
+// per-user by definition. Raw advapi32 FFI keeps this dependency-free (no new
+// crate, so the rustc 1.75 CI pin and the lockfile stay untouched).
+
+#[cfg(target_os = "windows")]
+mod reg {
+    use super::{ov_get, ov_set, CfgOverrides, OV_FIELDS};
+    use std::os::windows::ffi::OsStrExt;
+
+    const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as isize;
+    const KEY_READ: u32 = 0x2_0019;
+    const KEY_WRITE: u32 = 0x2_0006;
+    /// Read/write the 64-bit view from any process bitness, so a 32-bit build
+    /// and a 64-bit build see the same record instead of Wow6432Node.
+    const KEY_WOW64_64KEY: u32 = 0x0100;
+    const REG_SZ: u32 = 1;
+    const ERROR_FILE_NOT_FOUND: i32 = 2;
+    const ERROR_SUCCESS: i32 = 0;
+
+    /// Registry key holding the authorization, relative to HKCU.
+    pub const KEY_PATH: &str = r"Software\zremote66\License";
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegCreateKeyExW(
+            hkey: isize,
+            sub_key: *const u16,
+            reserved: u32,
+            class: *const u16,
+            options: u32,
+            sam: u32,
+            security_attributes: *const core::ffi::c_void,
+            result: *mut isize,
+            disposition: *mut u32,
+        ) -> i32;
+        fn RegOpenKeyExW(
+            hkey: isize,
+            sub_key: *const u16,
+            options: u32,
+            sam: u32,
+            result: *mut isize,
+        ) -> i32;
+        fn RegSetValueExW(
+            hkey: isize,
+            value_name: *const u16,
+            reserved: u32,
+            ty: u32,
+            data: *const u8,
+            len: u32,
+        ) -> i32;
+        fn RegQueryValueExW(
+            hkey: isize,
+            value_name: *const u16,
+            reserved: *mut u32,
+            ty: *mut u32,
+            data: *mut u8,
+            len: *mut u32,
+        ) -> i32;
+        fn RegDeleteValueW(hkey: isize, value_name: *const u16) -> i32;
+        fn RegCloseKey(hkey: isize) -> i32;
+    }
+
+    fn wide(s: &str) -> Vec<u16> {
+        std::ffi::OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    /// Write every field; empty fields are removed so a re-issued authorization
+    /// never leaves a stale value behind.
+    pub fn write(o: &CfgOverrides) -> bool {
+        let sub = wide(KEY_PATH);
+        let mut hkey: isize = 0;
+        let mut disp: u32 = 0;
+        let rc = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                sub.as_ptr(),
+                0,
+                std::ptr::null(),
+                0,
+                KEY_WRITE | KEY_WOW64_64KEY,
+                std::ptr::null(),
+                &mut hkey,
+                &mut disp,
+            )
+        };
+        if rc != ERROR_SUCCESS || hkey == 0 {
+            log::warn!("zremote66 reg: create HKCU\\{} failed ({})", KEY_PATH, rc);
+            return false;
+        }
+        let mut ok = true;
+        for name in OV_FIELDS.iter() {
+            let vname = wide(name);
+            let val = ov_get(o, name).filter(|s| !s.is_empty());
+            let rc = unsafe {
+                match val {
+                    Some(s) => {
+                        let mut data: Vec<u16> = s.encode_utf16().collect();
+                        data.push(0); // REG_SZ is NUL terminated
+                        let bytes = data.len() * 2;
+                        RegSetValueExW(
+                            hkey,
+                            vname.as_ptr(),
+                            0,
+                            REG_SZ,
+                            data.as_ptr() as *const u8,
+                            bytes as u32,
+                        )
+                    }
+                    None => RegDeleteValueW(hkey, vname.as_ptr()),
+                }
+            };
+            // Deleting a value that was never written is not an error.
+            if rc != ERROR_SUCCESS && rc != ERROR_FILE_NOT_FOUND {
+                log::warn!("zremote66 reg: set {} failed ({})", name, rc);
+                ok = false;
+            }
+        }
+        unsafe {
+            RegCloseKey(hkey);
+        }
+        ok
+    }
+
+    /// Read the record; `None` when the key is absent or carries nothing.
+    pub fn read() -> Option<CfgOverrides> {
+        let sub = wide(KEY_PATH);
+        let mut hkey: isize = 0;
+        let rc = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                sub.as_ptr(),
+                0,
+                KEY_READ | KEY_WOW64_64KEY,
+                &mut hkey,
+            )
+        };
+        if rc != ERROR_SUCCESS || hkey == 0 {
+            return None;
+        }
+        let mut ov = CfgOverrides::default();
+        for name in OV_FIELDS.iter() {
+            let vname = wide(name);
+            let mut ty: u32 = 0;
+            let mut len: u32 = 0;
+            // First call: required size (bytes) for the string payload.
+            let rc = unsafe {
+                RegQueryValueExW(
+                    hkey,
+                    vname.as_ptr(),
+                    std::ptr::null_mut(),
+                    &mut ty,
+                    std::ptr::null_mut(),
+                    &mut len,
+                )
+            };
+            if rc != ERROR_SUCCESS || len < 2 || ty != REG_SZ {
+                continue;
+            }
+            let mut buf: Vec<u16> = vec![0u16; (len as usize) / 2 + 1];
+            let mut len2 = len;
+            let rc = unsafe {
+                RegQueryValueExW(
+                    hkey,
+                    vname.as_ptr(),
+                    std::ptr::null_mut(),
+                    &mut ty,
+                    buf.as_mut_ptr() as *mut u8,
+                    &mut len2,
+                )
+            };
+            if rc != ERROR_SUCCESS {
+                continue;
+            }
+            let end = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+            let s = String::from_utf16_lossy(&buf[..end]);
+            if !s.is_empty() {
+                ov_set(&mut ov, name, Some(s));
+            }
+        }
+        unsafe {
+            RegCloseKey(hkey);
+        }
+        if super::ov_has_any(&ov) {
+            Some(ov)
+        } else {
+            None
+        }
+    }
+}
+
+/// Non-Windows: no registry, callers fall through to sqlite.
+#[cfg(not(target_os = "windows"))]
+mod reg {
+    use super::CfgOverrides;
+    pub const KEY_PATH: &str = "";
+    pub fn write(_o: &CfgOverrides) -> bool {
+        false
+    }
+    pub fn read() -> Option<CfgOverrides> {
+        None
+    }
+}
+
 fn open_conn() -> Option<Connection> {
     let path = db_path();
     if path.as_os_str().is_empty() {
@@ -221,9 +513,8 @@ fn open_conn() -> Option<Connection> {
     Some(conn)
 }
 
-/// Read + decrypt the latest enabled `cfg0`. Returns `None` on any failure so the
-/// caller keeps original behaviour.
-pub fn load_cfg0() -> Option<CfgOverrides> {
+/// Read + decrypt the latest enabled `cfg0` from sqlite only.
+fn load_cfg0_sqlite() -> Option<CfgOverrides> {
     let conn = open_conn()?;
     let row: Option<String> = conn
         .query_row(
@@ -235,6 +526,28 @@ pub fn load_cfg0() -> Option<CfgOverrides> {
         .ok()?;
     let plain = aes_decrypt(&row?).ok()?;
     serde_json::from_slice::<CfgOverrides>(&plain).ok()
+}
+
+/// Read the effective `cfg0`. On Windows the current-user registry
+/// (`HKCU\Software\zremote66\License`) is authoritative: it is checked first and
+/// sqlite is only used when the registry holds no record (or to fill fields the
+/// registry does not carry). Returns `None` on any failure so the caller keeps
+/// the original behaviour.
+pub fn load_cfg0() -> Option<CfgOverrides> {
+    let db = load_cfg0_sqlite();
+    match reg::read() {
+        Some(r) => {
+            log::info!(
+                "zremote66 cfg0 source: HKCU\\{} (registry)",
+                reg::KEY_PATH
+            );
+            Some(match db {
+                Some(d) => ov_merge(&d, &r),
+                None => r,
+            })
+        }
+        None => db,
+    }
 }
 
 /// Append an audit event to `zrdp_log` with the current local time.
@@ -277,8 +590,9 @@ pub fn register_shutdown_hook() {
 }
 
 /// Serialize + AES-encrypt `ov`, then UPSERT into `zrdb_cfg` as `cfg0`:
-/// update the latest row when present, insert when absent.
-pub fn upsert_cfg0(ov: &CfgOverrides) -> bool {
+/// update the latest row when present, insert when absent. Returns the sqlite
+/// result only; `upsert_cfg0` below also mirrors to the registry.
+fn upsert_cfg0_sqlite(ov: &CfgOverrides) -> bool {
     let Some(conn) = open_conn() else {
         return false;
     };
@@ -308,6 +622,22 @@ pub fn upsert_cfg0(ov: &CfgOverrides) -> bool {
         ),
     };
     res.is_ok()
+}
+
+/// Persist `ov` to every available store: the sqlite cfg0 row and, on Windows,
+/// the current-user registry. Success means at least one store accepted it, so
+/// an installed build whose files are read-only for a standard user still
+/// persists the authorization (in HKCU) instead of reporting a false failure.
+pub fn upsert_cfg0(ov: &CfgOverrides) -> bool {
+    let db_ok = upsert_cfg0_sqlite(ov);
+    let reg_ok = reg::write(ov);
+    if !db_ok {
+        log::warn!(
+            "zremote66: sqlite cfg0 write failed (registry write: {})",
+            reg_ok
+        );
+    }
+    db_ok || reg_ok
 }
 
 /// Decrypt an operator-issued auth code (AES-encrypted JSON), merge its fields
