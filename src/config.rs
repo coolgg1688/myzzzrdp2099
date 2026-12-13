@@ -1345,7 +1345,11 @@ impl Config {
         rand::thread_rng().fill_bytes(&mut salt);
 
         let mut hasher = Sha256::new();
+        // machine-uid 只在桌面端依赖里，Android/iOS 用系统特征兜底
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         hasher.update(machine_uid::get().unwrap_or_default().as_bytes());
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        hasher.update(b"mobile");
         hasher.update(b"|");
         hasher.update(whoami::fallible::hostname().unwrap_or_default().as_bytes());
         hasher.update(b"|");
@@ -1366,12 +1370,7 @@ impl Config {
         n /= 4;
         let min = 10u64.pow(digits - 1);
         let id = min + n % (9 * min);
-        log::info!(
-            "Generated hardware-based id {} ({} digits, machine_uid={})",
-            id,
-            digits,
-            !machine_uid::get().unwrap_or_default().is_empty()
-        );
+        log::info!("Generated hardware-based id {} ({} digits)", id, digits);
         Some(id.to_string())
     }
 
