@@ -5,6 +5,11 @@ name: Regen Cargo.lock
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - zr-2.69.0
+    paths:
+      - '.regen-lock-trigger'
 
 permissions:
   contents: read
