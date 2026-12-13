@@ -2625,21 +2625,23 @@ class _AboutState extends State<_About> {
   /// Z远程协助: 重新生成 ID 过程中置真，避免重复点击并发注册。
   bool _regenBusy = false;
 
-  /// 生成一个符合会合服务器自定义 ID 规则的新 ID：
+  /// 生成一个符合 ID 服务器自定义 ID 规则的新 ID：
   /// `is_valid_custom_id` 要求 `^[a-zA-Z][\w-]{5,15}$`，故用 z + 9 位数字（共 10 位）。
   /// Z远程协助: 「重新生成ID」——点一次就由 native 侧按硬件指纹随机生成一个新的
-  /// 6~9 位数字 ID 并注册到会合服务器（不再需要用户输入任何内容），成功后原地显示。
+  /// 6~9 位数字 ID 并注册到 ID 服务器（不再需要用户输入任何内容），成功后原地显示。
   Future<void> _regenerateId(BuildContext context) async {
     if (_regenBusy || isWeb) return;
     setState(() => _regenBusy = true);
     try {
       final newId = await bind.mainRegenId();
-      if (newId.isNotEmpty) {
+      if (newId.startsWith('ERR:')) {
+        showToast('生成失败：${newId.substring(4)}');
+      } else if (newId.isNotEmpty) {
         if (mounted) setState(() => _myId = newId);
         gFFI.serverModel.fetchID();
         showToast('新 ID：$newId（主控端输入即可连接）');
       } else {
-        showToast('生成失败，请检查会合服务器连接后重试');
+        showToast('生成失败，请检查网络或 ID 服务器是否可用');
       }
     } catch (e) {
       showToast('生成失败：$e');

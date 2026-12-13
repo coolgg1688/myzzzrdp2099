@@ -70,12 +70,35 @@ class RegexValidationRule extends ValidationRule {
 }
 
 /// zremote66: ID 不再由用户手工输入。点一次「生成新 ID」就产出一个新的
-/// 硬件随机 6~9 位数字 ID，注册到会合服务器后直接把结果展示出来，
+/// 硬件随机 6~9 位数字 ID，注册到 ID 服务器后直接把结果展示出来，
 /// 主控端拿这串 ID 即可连接本机。
 void changeIdDialog() {
   var isInProgress = false;
   var msg = '';
   var newId = '';
+
+  // 把 native 返回的英文原因翻译成可读提示
+  String explain(String res) {
+    final code = res.replaceFirst('ERR:', '').trim();
+    switch (code) {
+      case 'Failed to connect to rendezvous server':
+        return '无法连接 ID 服务器，请检查网络后重试';
+      case 'Not available':
+        return '生成的 ID 已被占用，请再试一次';
+      case 'Too frequent':
+        return '操作过于频繁，请稍后再试';
+      case 'server_not_support':
+        return '当前 ID 服务器版本不支持更改 ID，请升级服务端';
+      case 'Server error':
+        return 'ID 服务器内部错误，请稍后再试';
+      case 'Invalid format':
+        return '生成的 ID 格式不合规';
+      case 'Cannot generate id from hardware':
+        return '无法读取本机硬件信息，生成失败';
+      default:
+        return '生成失败：$code';
+    }
+  }
 
   // 注意：dialogManager.show 的回调必须同步返回 Widget，异步逻辑放在内部闭包
   gFFI.dialogManager.show((setState, close, context) {
@@ -89,16 +112,17 @@ void changeIdDialog() {
       try {
         res = await bind.mainRegenId();
       } catch (e) {
-        res = '';
-        msg = '生成失败：$e';
+        res = 'ERR:$e';
       }
-      if (res.isNotEmpty) {
+      if (res.startsWith('ERR:')) {
+        msg = explain(res);
+      } else if (res.isNotEmpty) {
         newId = res;
         msg = '';
         // 主界面 ID 同步刷新
         gFFI.serverModel.fetchID();
-      } else if (msg.isEmpty) {
-        msg = '生成失败，请检查网络或会合服务器是否可用';
+      } else {
+        msg = '生成失败，请检查网络或 ID 服务器是否可用';
       }
       setState(() {
         isInProgress = false;

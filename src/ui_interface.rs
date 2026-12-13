@@ -948,29 +948,61 @@ pub fn change_id(id: String) {
     });
 }
 
-/// zremote66: 「生成新 ID」——每次调用产出一个新的硬件随机 6~9 位数字 ID，
-/// 向会合服务器完成注册并把新 ID 写入配置；返回新 ID（注册失败返回空串）。
-/// 主控端直接用返回的 ID 即可连接控制本机。
+/// zremote66: 「生成新 ID」——每次调用产出一个新的硬件随机 6~9 位数字 ID。
+///
+/// 实现说明：不走 `change_id_shared` 的 TCP `register_pk` 探测——该路径在部分
+/// ID 服务器版本上直接返回 NOT_SUPPORT（TCP 分支未实现 register_pk），会造成
+/// "生成失败"。改为本地写入新 ID + 立即重启会合连接，由客户端自己的
+/// register_pk（UDP/正常通道）把「新 ID + uuid + 公钥」注册到 ID 服务器，
+/// 主控端随后即可用新 ID 连接。
+///
+/// 返回：成功为纯数字新 ID；失败为 "ERR:<原因>"（UI 直接展示，不假成功）。
 #[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
 pub fn regen_id() -> String {
     let old_id = get_id();
     for _ in 0..8 {
         let Some(new_id) = hbb_common::config::Config::gen_random_id() else {
-            break;
+            regen_log("ERR: Cannot generate id from hardware");
+            return "ERR:Cannot generate id from hardware".to_owned();
         };
         if new_id == old_id {
             continue;
         }
-        reset_async_job_status();
-        let err = change_id_shared(new_id.clone(), old_id.clone());
-        if err.is_empty() {
-            log::info!("Regenerated id: {} -> {}", old_id, new_id);
-            return new_id;
+        // 1) 落盘新 ID，并标记为已确认（避免弹出"确认新 ID"）
+        Config::set_id(&new_id);
+        Config::set_key_confirmed(true);
+        // 2) 校验确实写入
+        let written = Config::get_id();
+        if written != new_id {
+            regen_log(&format!("ERR: persist failed, got {}", written));
+            return format!("ERR:Persist id failed (got {})", written);
         }
-        log::warn!("Regenerate id {} rejected: {}", new_id, err);
-        // ID 被占用/格式问题：换一个再试
+        // 3) 重启会合连接，让核心用新 ID 重新 register_pk 到 ID 服务器
+        crate::rendezvous_mediator::RendezvousMediator::restart();
+        regen_log(&format!("OK {} -> {}", old_id, new_id));
+        log::info!("Regenerated id: {} -> {}", old_id, new_id);
+        return new_id;
     }
-    String::new()
+    regen_log("ERR: id collision with current id");
+    "ERR:Cannot generate id from hardware".to_owned()
+}
+
+/// 诊断日志：%TEMP%/zremote66_regen.log（现场排查 ID 生成失败原因）
+#[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
+fn regen_log(msg: &str) {
+    use std::io::Write;
+    let path = std::env::temp_dir().join("zremote66_regen.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = writeln!(f, "{} {}", ts, msg);
+    }
 }
 
 #[inline]
