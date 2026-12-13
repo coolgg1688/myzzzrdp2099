@@ -827,6 +827,11 @@ class RustdeskImpl {
     throw UnimplementedError("mainChangeId");
   }
 
+  /// zremote66: 生成新 ID（硬件随机 6~9 位数字）。Web 端不支持，后端缺失。
+  Future<String> mainRegenId({dynamic hint}) async {
+    return '';
+  }
+
   Future<String> mainGetAsyncStatus({dynamic hint}) {
     throw UnimplementedError("mainGetAsyncStatus");
   }
